@@ -21,6 +21,7 @@ import {
   compareVersion,
   isCanonicalVersion,
   USER_FACET_FAMILIES,
+  accountPrefKey,
   answerKey,
   collNameKey,
   importPrefKey,
@@ -29,6 +30,7 @@ import {
   occTagKey,
   parseUserFacetKey,
   parseVersion,
+  photoPickKey,
   tagNameKey,
   ufFacetKey,
   ufKindTagKey,
@@ -406,6 +408,13 @@ describe('Push', () => {
       [tagNameKey(tag), { name: 'Grail' }],
       [answerKey('mfc', head), { item: 'change', rev: 'imp:7', choice: 'undo' }],
       [importPrefKey('mfc'), { import_policy: 'ASK' }],
+      [photoPickKey(head), { derivative_id: 'e'.repeat(64) }],
+      [accountPrefKey('theme'), { theme: 'dark' }],
+      [
+        accountPrefKey('case'),
+        { pattern: 'ikea-klingsbo', ceiling_tenths_mm: 24384, clearance_tenths_mm: 254, wall: 'cream', wall_custom: '#ffffff', arrange: 'series-scale-name', show_estimated: true },
+      ],
+      [accountPrefKey('recents'), { searches: ['saber'] }],
     ];
     expect(new Set(edits.map(([key]) => parseUserFacetKey(key)?.family))).toEqual(new Set(USER_FACET_FAMILIES));
     const events = edits.map(([key, body], i) => upsert(key, mint(caller, i), JSON.stringify({ ...body, ...DISPLAY })));

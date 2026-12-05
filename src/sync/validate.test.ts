@@ -6,13 +6,16 @@ import {
   SyncOp,
   USER_FACET_FAMILIES,
   USER_FACET_PAYLOAD_SCHEMAS,
+  accountPrefKey,
   answerKey,
   canonicalVersion,
+  photoPickKey,
   collNameKey,
   importPrefKey,
   occFacetKey,
   occOriginKey,
   occTagKey,
+  parseUserFacetKey,
   tagNameKey,
   ufFacetKey,
   ufKindTagKey,
@@ -160,6 +163,14 @@ describe('validateEvent', () => {
       invalid: { item: 'figure', rev: 'r1', choice: 'keep', copies: [{ occ: OCC, status: 'removed' }] },
     },
     'pref/import': { key: importPrefKey('mfc'), valid: { import_policy: 'FAVOR_APP', disposition_list: '1144' }, invalid: { import_policy: 'favor_app' } },
+    'photo/pick': { key: photoPickKey(HEAD), valid: { derivative_id: 'a'.repeat(64) }, invalid: { derivative_id: 'A'.repeat(64) } },
+    'pref/theme': { key: accountPrefKey('theme'), valid: { theme: 'system' }, invalid: { theme: 'sepia' } },
+    'pref/case': {
+      key: accountPrefKey('case'),
+      valid: { pattern: 'ikea-klingsbo', ceiling_tenths_mm: 24384, clearance_tenths_mm: 254, wall: 'cream', wall_custom: '#ffffff', arrange: 'series-scale-name', show_estimated: true },
+      invalid: { pattern: 'ikea-klingsbo' },
+    },
+    'pref/recents': { key: accountPrefKey('recents'), valid: { searches: ['saber', 'rin'] }, invalid: { searches: [] } },
   };
   const withDisplay = (payload: object) => JSON.stringify({ ...payload, ...DISPLAY });
   const check = (key: string, payload: object) => validateEvent(event({ facetKey: key, payload: withDisplay(payload) }), ctx);
@@ -222,6 +233,62 @@ describe('validateEvent', () => {
 
   it.each(refused.map((v) => [v.key]))('refuses the golden key %s as not user-owned', (key) => {
     expect(check(key, {})).toMatchObject({ ok: false, userOwned: false, reason: expect.stringMatching(/^facet_key_not_user_owned: /) });
+  });
+
+  // golden/photo-pick-vectors.json and golden/account-pref-vectors.json (0.9.0): every push, on the
+  // family's key, accepted or refused with the contract's code. A DELETE carrying a payload and a
+  // payload its schema refuses are both payload_invalid.
+  interface PushVector {
+    name: string;
+    op: 'UPSERT' | 'DELETE';
+    body?: unknown;
+    raw?: string;
+    expect: 'accepted' | 'payload_invalid';
+    why?: 'schema' | 'delete_payload';
+  }
+  const picks = JSON.parse(readFileSync(require.resolve('@figurecollecting/fc-api-contract/golden/photo-pick-vectors.json'), 'utf8')) as { key: string; pushes: PushVector[] };
+  const prefs = JSON.parse(readFileSync(require.resolve('@figurecollecting/fc-api-contract/golden/account-pref-vectors.json'), 'utf8')) as {
+    families: Record<string, { key: string; pushes: PushVector[] }>;
+  };
+  const pushVectors = [picks, ...Object.values(prefs.families)].flatMap(({ key, pushes }) => pushes.map((p) => ({ ...p, key, label: `${key}: ${p.name}` })));
+
+  it('meets all four 0.9.0 families, each accepted and refused, a DELETE with a payload among the refused', () => {
+    const families = (expect_: string) => new Set(pushVectors.filter((v) => v.expect === expect_).map((v) => parseUserFacetKey(v.key)?.family));
+    expect(families('accepted')).toEqual(new Set(['photo/pick', 'pref/theme', 'pref/case', 'pref/recents']));
+    expect(families('payload_invalid')).toEqual(families('accepted'));
+    expect(new Set(pushVectors.filter((v) => v.why === 'delete_payload').map((v) => v.key)).size).toBe(4);
+    expect(pushVectors.length).toBeGreaterThan(100);
+  });
+
+  it.each(pushVectors)('$label', ({ key, op, body, raw, expect: outcome }) => {
+    const payload = raw ?? JSON.stringify(body);
+    const verdict = validateEvent(event({ facetKey: key, op: op === 'DELETE' ? SyncOp.DELETE : SyncOp.UPSERT, payload }), ctx);
+    if (outcome === 'accepted') expect(verdict).toEqual(OK);
+    else expect(verdict).toMatchObject({ ok: false, userOwned: true, reason: expect.stringMatching(/^payload_invalid: /) });
+  });
+
+  it.each([
+    ['a photo pick of a figure id that is not a uuid', 'photo/not-a-uuid/pick'],
+    ['a photo pick of an uppercase figure id', `photo/${HEAD.toUpperCase()}/pick`],
+    ['a photo pick of a site, not a figure', 'photo/mfc/pick'],
+    ['a preference the contract does not name', 'pref/language'],
+    ['a preference of a site that is not an import preference', 'pref/mfc/theme'],
+    ['a preference of another account, by id', `pref/${HEAD}/theme`],
+    ['a preference with a trailing slash', 'pref/theme/'],
+  ])('refuses %s as not user-owned', (_why, key) => {
+    expect(check(key, { theme: 'dark' })).toMatchObject({ ok: false, userOwned: false, reason: expect.stringMatching(/^facet_key_not_user_owned: /) });
+  });
+
+  it('refuses a recent-searches payload over MAX_PAYLOAD_BYTES before its schema, and never echoes a search', () => {
+    const search = 'secret-search';
+    const json = JSON.stringify({ searches: [search], ...DISPLAY });
+    const over = validateEvent(event({ facetKey: accountPrefKey('recents'), payload: json + ' '.repeat(MAX_PAYLOAD_BYTES - json.length + 1) }), ctx);
+    expect(over).toMatchObject({ ok: false, reason: 'payload_invalid: payload over 65536 bytes' });
+    for (const payload of [JSON.stringify({ searches: [search, search], ...DISPLAY }), JSON.stringify({ searches: [` ${search}`], ...DISPLAY })]) {
+      const verdict = validateEvent(event({ facetKey: accountPrefKey('recents'), payload }), ctx);
+      expect(verdict.ok === false && verdict.reason).toMatch(/^payload_invalid: /);
+      expect(verdict.ok === false && verdict.reason).not.toContain(search);
+    }
   });
 
   it('takes a schema-valid payload of MAX_PAYLOAD_BYTES and refuses one byte more, counted as UTF-8', () => {

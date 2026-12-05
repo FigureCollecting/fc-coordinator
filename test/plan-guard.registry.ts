@@ -30,6 +30,10 @@ export const REGISTRY: GuardEntry[] = [
   // ── sync (src/sync/store.ts) ────────────────────────────────────────────────────────────────
   read('store.readFacet', /^SELECT facet_key, version, op, payload FROM facet_state WHERE user_id = \$1 AND facet_key = \$2( FOR UPDATE)?$/),
   write('store.applyEvent', /^WITH fed AS \( INSERT INTO feed_event \(user_id, facet_key, version, op, payload, opens_txn\) VALUES/),
+  // RETENTION (0010): the replaced event's seq, then the erase, two primary-key probes inside the function
+  // (test/sync/account-prefs.test.ts explains its UPDATE after 12,000 events); the call itself has no plan to judge.
+  read('store.replacedSeq', /^SELECT seq FROM facet_state WHERE user_id = \$1 AND facet_key = \$2$/),
+  write('store.eraseReplacedAccountPref', /^SELECT erase_replaced_account_pref\(\$1, \$2, \$3\)$/),
   write('store.keepHeld', /^INSERT INTO held_edit \(user_id, client_id, ordinal, facet_key, version, op, payload, basis_seq\) VALUES/),
   // Delta's page: the deep cursor of a whale reads its own rows only (C-6 is U11's).
   read('store.readFeed', /^SELECT seq, facet_key, version, op, payload, opens_txn FROM feed_event WHERE user_id = \$1 AND seq > \$2 ORDER BY seq LIMIT \$3$/),
