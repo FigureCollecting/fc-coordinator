@@ -17,6 +17,7 @@ import {
   SERVER_FACET_FAMILIES,
   SyncOp,
   USER_FACET_FAMILIES,
+  accountPrefKey,
   answerKey,
   collNameKey,
   collectionRef,
@@ -29,6 +30,7 @@ import {
   occTagKey,
   parseServerFacetKey,
   parseUserFacetKey,
+  photoPickKey,
   tagNameKey,
   ufFacetKey,
   ufKindTagKey,
@@ -232,6 +234,12 @@ function keyFor(family: Family, i: number): string {
       return answerKey('mfc', pick(HEADS, i));
     case 'pref/import':
       return importPrefKey('mfc');
+    case 'photo/pick':
+      return photoPickKey(pick(HEADS, i));
+    case 'pref/theme':
+    case 'pref/case':
+    case 'pref/recents':
+      return accountPrefKey(family.slice(5) as 'theme');
     case 'holding/status':
     case 'holding/count':
       return `holding/${pick(HEADS, i)}/${family.slice(8)}`;
@@ -281,6 +289,17 @@ function payloadFor(family: Family, n: number): string {
           : { item: pick(IMPORT_ITEMS, n), rev: `r${n}`, choice: pick(['keep', 'take', 'undo', 'dismiss'], n) };
       case 'pref/import':
         return { import_policy: pick(['ASK', 'FAVOR_APP', 'FAVOR_MFC'], n) };
+      case 'photo/pick':
+        return { derivative_id: pick(['a', 'b', 'c'], n).repeat(64) };
+      case 'pref/theme':
+        return { theme: pick(['dark', 'light', 'system'], n) };
+      case 'pref/case':
+        return {
+          pattern: pick(['ikea-klingsbo', 'ikea-detolf'], n), ceiling_tenths_mm: 24384 + n, clearance_tenths_mm: 254, wall: 'cream',
+          wall_custom: '#ffffff', arrange: 'series-scale-name', show_estimated: n % 2 === 0,
+        };
+      case 'pref/recents':
+        return { searches: [`search ${n}`, `search ${n + 1}`] };
       case 'holding/status':
         return { status: 'owned' };
       case 'holding/count':
@@ -398,6 +417,13 @@ describe('(1) convergence', () => {
         expect(sorted(devices[0].local)).toEqual(sorted(devices[1].local));
         expect(sorted(devices[0].local)).toEqual(sorted(replay.local));
         expect(sorted(replay.local)).toEqual(sorted(authoritative));
+        // RETENTION: of each account preference the feed holds at most the value in force.
+        const kept = await db.admin.query<{ facet_key: string; version: string }>(
+          "SELECT facet_key, version FROM feed_event WHERE user_id = $1 AND facet_key LIKE 'pref/%' AND facet_key <> 'pref/mfc/import' AND op = 'upsert' ORDER BY facet_key",
+          [a.userId],
+        );
+        const inForce = [...authoritative].filter(([key, f]) => key.startsWith('pref/') && key !== 'pref/mfc/import' && f.op === SyncOp.UPSERT);
+        expect(kept.rows.map((r) => [r.facet_key, r.version]), SEEDED).toEqual(inForce.sort(([x], [y]) => (x < y ? -1 : 1)).map(([key, f]) => [key, f.version]));
       }),
       {
         numRuns: 200,

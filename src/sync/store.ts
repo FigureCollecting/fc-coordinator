@@ -1,7 +1,10 @@
-// SQL over migrations/0003_sync.sql and 0004_sync_transactions.sql. Each function runs on the client it is handed, so Push can
-// hold one transaction across them. Versions are ordered by the contract's compareVersion in
+// SQL over migrations/0003_sync.sql, 0004_sync_transactions.sql and 0010_account_pref_retention.sql. Each function runs on the
+// client it is handed, so Push can hold one transaction across them. Versions are ordered by the contract's compareVersion in
 // this process, never by SQL < or > (a locale collation is not bytewise).
-import { canonicalInstant, compareVersion, parseVersion } from '@figurecollecting/fc-api-contract';
+import { ACCOUNT_PREFS, accountPrefKey, canonicalInstant, compareVersion, parseVersion } from '@figurecollecting/fc-api-contract';
+
+/** sync.proto rule 6 RETENTION: the keys whose replaced value the server erases (pref/theme, pref/case, pref/recents). */
+export const ERASED_WHEN_REPLACED: ReadonlySet<string> = new Set(ACCOUNT_PREFS.map(accountPrefKey));
 
 export interface SqlClient {
   query<R>(text: string, values?: readonly unknown[]): Promise<{ rows: R[] }>;
@@ -133,6 +136,11 @@ export async function applyEvent(
   if (stored !== undefined && compareVersion(event.version, stored.version) <= 0) {
     return { applied: false, current: stored };
   }
+  // RETENTION (0010): the event about to be replaced, when it holds an account preference's value.
+  const replaced =
+    stored?.op === 'upsert' && ERASED_WHEN_REPLACED.has(event.facetKey)
+      ? (await tx.query<{ seq: string }>('SELECT seq FROM facet_state WHERE user_id = $1 AND facet_key = $2', [userId, event.facetKey])).rows[0]!.seq
+      : undefined;
   await tx.query(
     `WITH fed AS (
        INSERT INTO feed_event (user_id, facet_key, version, op, payload, opens_txn)
@@ -145,6 +153,8 @@ export async function applyEvent(
        SET version = EXCLUDED.version, op = EXCLUDED.op, payload = EXCLUDED.payload, seq = EXCLUDED.seq`,
     [userId, event.facetKey, event.version, event.op, event.payload, feed.opens()],
   );
+  // The replaced value becomes a tombstone at its own version, in place.
+  if (replaced !== undefined) await tx.query('SELECT erase_replaced_account_pref($1, $2, $3)', [userId, event.facetKey, replaced]);
   return { applied: true, current: event };
 }
 

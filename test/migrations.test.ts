@@ -33,7 +33,7 @@ describe('migrations — numbered-SQL doctrine', () => {
     // refuses a back-dated prefix (exit 6), so this file can never be added
     // later to a database that has already applied 0001 — it is 0000 or it is a
     // hand-run psql nobody can prove.
-    expect(files).toEqual(['0000_grants.sql', '0001_identity.sql', '0002_collection.sql', '0003_sync.sql', '0004_sync_transactions.sql', '0005_import.sql', '0006_import_reimport.sql', '0007_display_restriction.sql', '0008_mask_store_revocation.sql', '0009_late_edit_indexes.sql']);
+    expect(files).toEqual(['0000_grants.sql', '0001_identity.sql', '0002_collection.sql', '0003_sync.sql', '0004_sync_transactions.sql', '0005_import.sql', '0006_import_reimport.sql', '0007_display_restriction.sql', '0008_mask_store_revocation.sql', '0009_late_edit_indexes.sql', '0010_account_pref_retention.sql']);
   });
 
   it('contains no transaction control — the runner owns the boundaries (psql -1)', () => {
@@ -119,10 +119,10 @@ describe('migrations — applied by scripts/migrate.sh against a real Postgres',
     await pg?.stop();
   });
 
-  it('applies all ten migrations in one run and records them in the ledger', async () => {
+  it('applies all eleven migrations in one run and records them in the ledger', async () => {
     const run = await migrate();
     expect(run.exitCode).toBe(0);
-    expect(run.output).toContain('applied=10 skipped=0');
+    expect(run.output).toContain('applied=11 skipped=0');
 
     const ledger = await asMigratorDb('SELECT filename FROM schema_migrations ORDER BY filename');
     expect(ledger.stdout.trim().split('\n')).toEqual([
@@ -136,13 +136,14 @@ describe('migrations — applied by scripts/migrate.sh against a real Postgres',
       '0007_display_restriction.sql',
       '0008_mask_store_revocation.sql',
       '0009_late_edit_indexes.sql',
+      '0010_account_pref_retention.sql',
     ]);
   });
 
   it('is a no-op on re-run', async () => {
     const run = await migrate();
     expect(run.exitCode).toBe(0);
-    expect(run.output).toContain('applied=0 skipped=10');
+    expect(run.output).toContain('applied=0 skipped=11');
   });
 
   describe('0009_late_edit_indexes', () => {
@@ -424,6 +425,90 @@ describe('migrations — applied by scripts/migrate.sh against a real Postgres',
         expect([i, run.exitCode]).not.toEqual([i, 0]);
         expect(run.output).toMatch(/check constraint/i);
       }
+    });
+  });
+
+  // 0010: sync.proto rule 6 RETENTION. The app role still cannot rewrite the feed; the one rewrite it
+  // may ask for empties a replaced event of pref/theme, pref/case or pref/recents, by its seq.
+  describe('0010_account_pref_retention for the application role', () => {
+    const [U, V] = ['99999999-9999-4999-8999-999999999999', '99999999-9999-4999-8999-99999999999a'];
+    const at = (n: number) => `2026-11-22T00:00:0${n}.000000Z#0000000000#0f3a5c7e9b1d2f4a6c8e0b2d4f6a8c0e`;
+    /** Apply an event the way store.ts applyEvent does: append, and point facet_state at it. Its seq. */
+    const apply = async (user: string, key: string, n: number, payload: string): Promise<string> => {
+      const run = await asMigratorDb(
+        `WITH fed AS (INSERT INTO feed_event (user_id, facet_key, version, op, payload) VALUES ('${user}', '${key}', '${at(n)}', '${payload === '' ? 'delete' : 'upsert'}', '${payload}') RETURNING seq)
+         INSERT INTO facet_state (user_id, facet_key, version, op, payload, seq) SELECT '${user}', '${key}', '${at(n)}', '${payload === '' ? 'delete' : 'upsert'}', '${payload}', seq FROM fed
+         ON CONFLICT (user_id, facet_key) DO UPDATE SET version = EXCLUDED.version, op = EXCLUDED.op, payload = EXCLUDED.payload, seq = EXCLUDED.seq
+         RETURNING seq`,
+      );
+      expect(run.exitCode, run.output).toBe(0);
+      return run.stdout.trim().split('\n')[0]!;
+    };
+    const erase = async (user: string, key: string, seq: string): Promise<string> => {
+      const run = await asApp(`SELECT erase_replaced_account_pref('${user}', '${key}', ${seq})`);
+      expect(run.exitCode, run.output).toBe(0);
+      return run.stdout.trim();
+    };
+    const history = async (user: string, key: string): Promise<string[]> =>
+      (await asMigratorDb(`SELECT op || ':' || payload FROM feed_event WHERE user_id = '${user}' AND facet_key = '${key}' ORDER BY seq`)).stdout.trim().split('\n').filter(Boolean);
+
+    beforeAll(async () => {
+      await asMigratorDb(`INSERT INTO app_user (id) VALUES ('${U}'), ('${V}')`);
+    });
+
+    it('still refuses the app any UPDATE or DELETE of the feed', async () => {
+      for (const sql of ["UPDATE feed_event SET payload = '' WHERE false", 'DELETE FROM feed_event WHERE false']) {
+        const run = await asApp(sql);
+        expect(run.exitCode).not.toBe(0);
+        expect(run.output).toMatch(/42501|permission denied/i);
+      }
+    });
+
+    it('runs as its owner with a fixed search_path, and only the app may call it', async () => {
+      const fn = await asMigratorDb(
+        "SELECT prosecdef, array_to_string(proconfig, ','), pg_get_userbyid(proowner) = current_user FROM pg_proc WHERE proname = 'erase_replaced_account_pref'",
+      );
+      expect(fn.stdout.trim()).toBe('t|search_path=pg_catalog, pg_temp|t');
+      const may = await asMigratorDb(
+        "SELECT has_function_privilege('coordinator', 'erase_replaced_account_pref(uuid, text, bigint)', 'EXECUTE'), has_function_privilege('public', 'erase_replaced_account_pref(uuid, text, bigint)', 'EXECUTE')",
+      );
+      expect(may.stdout.trim()).toBe('t|f');
+    });
+
+    it.each(['pref/theme', 'pref/case', 'pref/recents'])('empties a replaced %s value, never the one in force', async (key) => {
+      const one = await apply(U, key, 1, '{"a":1}');
+      // The boundary: the value in force is not a replaced one.
+      expect(await erase(U, key, one)).toBe('0');
+      expect(await history(U, key)).toEqual(['upsert:{"a":1}']);
+      // One past it: replaced, so erased in place, once.
+      const two = await apply(U, key, 2, '{"a":2}');
+      expect(await erase(U, key, two)).toBe('0');
+      expect(await erase(U, key, one)).toBe('1');
+      expect(await erase(U, key, one)).toBe('0');
+      expect(await history(U, key)).toEqual(['delete:', 'upsert:{"a":2}']);
+      await apply(U, key, 3, '');
+      expect(await erase(U, key, two)).toBe('1');
+      expect(await history(U, key)).toEqual(['delete:', 'delete:', 'delete:']);
+    });
+
+    it('touches no other key, no other user, and no seq of another key or user named under this one', async () => {
+      for (const key of ['photo/0b0c7c7e-2f1d-4c1e-9a1b-3c4d5e6f7a8b/pick', 'pref/mfc/import', 'uf/0b0c7c7e-2f1d-4c1e-9a1b-3c4d5e6f7a8b/note']) {
+        const first = await apply(U, key, 1, '{"a":1}');
+        await apply(U, key, 2, '{"a":2}');
+        expect(await erase(U, key, first)).toBe('0');
+        expect(await erase(U, 'pref/theme', first)).toBe('0');
+        expect(await history(U, key)).toEqual(['upsert:{"a":1}', 'upsert:{"a":2}']);
+      }
+      const theirs = await apply(V, 'pref/case', 1, '{"v":1}');
+      await apply(V, 'pref/case', 2, '{"v":2}');
+      // V's theme is written after the replaced look, so the look's seq is below the theme in force too.
+      await apply(V, 'pref/theme', 1, '{"t":1}');
+      await apply(U, 'pref/case', 4, '{"a":4}');
+      // V's replaced value, named under U or under another key: refused; under V and its key: erased.
+      expect(await erase(U, 'pref/case', theirs)).toBe('0');
+      expect(await erase(V, 'pref/theme', theirs)).toBe('0');
+      expect(await history(V, 'pref/case')).toEqual(['upsert:{"v":1}', 'upsert:{"v":2}']);
+      expect(await erase(V, 'pref/case', theirs)).toBe('1');
     });
   });
 
@@ -721,7 +806,7 @@ describe('migrations — applied by scripts/migrate.sh against a real Postgres',
   it('still exits 0 on a correctly named directory', async () => {
     const run = await migrate();
     expect(run.exitCode).toBe(0);
-    expect(run.output).toContain('applied=0 skipped=10');
+    expect(run.output).toContain('applied=0 skipped=11');
   });
 
   it('refuses the whole run when an applied migration has been edited on disk', async () => {

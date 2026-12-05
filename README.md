@@ -521,6 +521,7 @@ re-run).
 | `0007_display_restriction.sql` | `display_restriction` (rule id, level image/product/source, subject, scope no_display/owner_views_only/no_share/no_mask): data the coordinator reads at the image-list chokepoint; the CHECKs are the writer's rules; the app role may only read it |
 | `0008_mask_store_revocation.sql` | MASK-G: a store's cut-out revocation is one `display_restriction` row, held to one shape by a CHECK: rule `mask-store:<site key>`, level `source`, the site key in the spine's grammar `^[a-z0-9]+(-[a-z0-9]+)*$`, scope `no_mask` (written by `scripts/mask-store.sh`) |
 | `0009_late_edit_indexes.sql` | No transaction (built `CONCURRENTLY`). The late-edit path's indexes: `feed_event (user_id, facet_key, seq)`, `feed_event (user_id, seq) WHERE opens_txn`, and `(user_id, head_id)` on `import_row_base`, `import_kept_copy` and `import_copy_base`. Two STORED generated columns on `facet_state`, `occ_head` and `occ_origin` (what `figureOccs` compares), each with a partial index, so a score or status edit stays HOT. The database's session limits: `idle_in_transaction_session_timeout` 120 s, `statement_timeout` 30 s |
+| `0010_account_pref_retention.sql` | `erase_replaced_account_pref(user, key, seq)`, SECURITY DEFINER, executable by the app role only: it empties the named `pref/theme`, `pref/case` or `pref/recents` feed event of that user only if it is a live value below the one in force (contract 0.9.0 RETENTION). The app role still has no UPDATE or DELETE on `feed_event` |
 
 ### A store asks for its cut-outs to be removed (MASK-G)
 
@@ -797,12 +798,26 @@ running or queued per replica (then UNAVAILABLE), a queued Push whose client
 leaves is dropped, and a Connect request body over 16 MiB is RESOURCE_EXHAUSTED.
 
 Facet keys follow fc-api-contract 0.3.0 (sync.proto rule 6): Push takes the
-fourteen user-owned families (`occ/*`, `uf/*`, `coll/*/*/name`, `tag/*/name`,
+sixteen user-owned families (`occ/*`, `uf/*`, `coll/*/*/name`, `tag/*/name`,
 `res/*/*`, `pref/*/import`) and checks each payload against its family's
 schema. A server-owned key (`occ/{occ}/origin`, `imp/*`) and a retired 0.2.x
 `holding/*` key are REJECTED `facet_key_not_user_owned`; `holding/*` rows
 already stored stay inert. `scripts/holding-audit.sql` counts them in one
 read-only transaction (`psql -X -A -f scripts/holding-audit.sql`).
+
+Contract 0.9.0 adds four families that follow the account, not the device:
+`photo/{head_id}/pick` (the photo a user picked for a figure), `pref/theme`,
+`pref/case` (the look of the display case) and `pref/recents` (the recent
+searches). Push checks each against its schema like any facet, and the last
+writer wins per key. RETENTION (sync.proto rule 6): the server keeps only the
+latest value of `pref/theme`, `pref/case` and `pref/recents`. When a Push
+replaces one, `applyEvent` calls `erase_replaced_account_pref`
+(`0010_account_pref_retention.sql`), which turns the replaced feed event into a
+tombstone at its own version with an empty payload, in place, so no cursor
+moves. A DELETE erases the stored value the same way. The receipts hold no
+payload. The photo pick keeps its history like every other facet. Erased events
+stay in the feed (the contract never removes one), so a new device still pages
+through one small tombstone per replaced value. Nothing logs a search or a pick.
 
 Each Push is one server transaction (sync.proto rule 7): its written events
 are consecutive in the user's feed and Delta sets `commit_cursor` on the last

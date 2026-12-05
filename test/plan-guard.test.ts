@@ -135,6 +135,8 @@ async function scenario(label: string, rows: number, between?: (userId: string) 
   await pushed(a, [edit(a, `res/mfc/${headFor(x3)}`, { item: 'figure', rev: item.rev, choice: 'keep' }, seen, 1_000)]);
   ok(await a.status());
   ok(await b.delta({ cursor: bSaw, limit: 500 }));
+  // RETENTION (0010): the second recent-searches list erases the first in place.
+  await pushed(a, [edit(a, 'pref/recents', { searches: ['saber'] }, seen, 2_000), edit(a, 'pref/recents', { searches: ['rin', 'saber'] }, seen, 3_000)]);
   scope = 'setup';
   return { userId: a.userId, S1: headFor(x1), S2: headFor(x2), cx1, cx2, outcomes: outcomes(late), bSaw };
 }
