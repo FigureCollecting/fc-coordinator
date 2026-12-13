@@ -480,6 +480,8 @@ actual `scripts/migrate.sh` against it. Docker must be running.
 
 ## Migrate
 
+Adding a query, table, index or migration? Work through [`docs/SCHEMA-REVIEW.md`](docs/SCHEMA-REVIEW.md) first.
+
 ```
 PGHOST=... PGUSER=<migrator> PGPASSWORD=... PGDATABASE=fccoord \
   npm run migrate
