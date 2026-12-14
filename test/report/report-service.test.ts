@@ -374,6 +374,25 @@ describe('S6: a repeated report_id', () => {
     }
   });
 
+  it('is still a repeat at the last moment the report is valid (minute 1 day ahead, 16 days + 59.999 s later)', async () => {
+    openFreshLimits();
+    const a = await ReportCaller.enrol(h);
+    const start = reportNow;
+    try {
+      // On a minute boundary, so the report's minute window ends exactly 16 days + 59.999 s after the send.
+      reportNow = Math.floor(start / 60_000) * 60_000;
+      const minute = minuteNow() + 24 * 60;
+      expect((await a.send(body('RREPEAT05', minute))).statusCode).toBe(200);
+      reportNow = (minute + 15 * 24 * 60) * 60_000 + 59_999;
+      openFreshLimits();
+      const again = await observe(() => a.send(body('RREPEAT05', minute)));
+      expect(again.result.statusCode).toBe(200);
+      expect(reportLines(again)).toEqual([]);
+    } finally {
+      reportNow = start;
+    }
+  });
+
   it('is never deduplicated on a rejected report: each refusal writes its own line', async () => {
     openFreshLimits();
     const a = await ReportCaller.enrol(h);

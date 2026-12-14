@@ -67,6 +67,15 @@ describe('createReportLimiter', () => {
     expect(limiter.take('d5', 'a3')).toBe('global');
   });
 
+  it('names device, then account, before global, while global is full as well', () => {
+    const limiter = createReportLimiter({ now: () => 0, limits: { device: { max: 1, windowMs: HOUR }, account: { max: 1, windowMs: DAY }, global: { max: 1, windowMs: HOUR } } });
+    expect(limiter.take('d1', 'a1')).toBeNull();
+    // All three are full now: the device is named first, then (another device) the account.
+    expect(limiter.take('d1', 'a1')).toBe('device');
+    expect(limiter.take('d2', 'a1')).toBe('account');
+    expect(limiter.take('d3', 'a3')).toBe('global');
+  });
+
   it('forgets a key whose calls have all aged out, so idle devices and accounts hold no memory', () => {
     let now = 0;
     const limiter = createReportLimiter({ now: () => now });
