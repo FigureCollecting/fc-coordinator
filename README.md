@@ -173,11 +173,14 @@ records the content type and HTTP version of every stream.
   `MEDIA_IMAGE_TIERS=on`; by default none are.
   List versions (contract 0.11.0, catalog.proto LIST VERSIONS): a head whose
   whole list is in one response carries a version, a hash of the list exactly
-  as sent. With `known`, pages are cut only between heads (a head over
-  `page_size` is sent split, with no version), a head whose version still
-  matches is named in `unchanged_head_ids` instead of being sent, and a call
-  may read up to 16 spine pages within 5 s. Such a call logs one line of
-  counts, never a head id or a version.
+  as sent. With `known`, pages are cut only between heads, and a head whose
+  version still matches is named in `unchanged_head_ids` instead of being
+  sent. A call reads up to 16 spine pages within 5 s; if its first head is
+  still open then, it reads on (200 rows a read, at most 64 reads) until that
+  head ends. A head is split, with no version, only when it is over
+  `page_size` or runs past that cap (about 12,800 rows), never for a head that
+  fits `page_size`. Every page token resumes at the same row on an older
+  replica. Such a call logs one line of counts, never a head id or a version.
 - **SearchProducts** passes one page through to `SpineRead.SearchProducts`
   (WK-17) with the assertion minted as for GetProducts. The query goes as
   typed; an empty one, or one over 256 code points once NFKC-normalized and

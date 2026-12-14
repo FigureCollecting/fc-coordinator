@@ -9,7 +9,7 @@ import { GetProductImagesResponseSchema as WireImagesResponseSchema } from '@fig
 import { ProductImageSchema } from '@figurecollecting/fc-api-contract';
 import type { FastifyInstance } from 'fastify';
 import { buildApp } from '../../src/app.js';
-import { MAX_SPINE_IMAGE_READS } from '../../src/connect/catalog.js';
+import { MAX_FIRST_HEAD_READS, MAX_SPINE_IMAGE_READS } from '../../src/connect/catalog.js';
 import type { DisplayRestriction } from '../../src/display/restrictions.js';
 import type { DisplayRestrictionSource } from '../../src/display/source.js';
 import { SpineReadClient } from '../../src/spine/spineReadClient.js';
@@ -408,6 +408,20 @@ describe('rules C, D and E: unchanged only for the exact list now sent', () => {
     expect(listsOf(pages)).toEqual([]);
   });
 
+  it('never names unchanged a head with nothing shown, even when known holds the empty list\'s version', async () => {
+    harness = await start({
+      restrictions: sourceOf([r('t1', 'product', H1, 'no_display')]),
+      respondImages: spineOf(() => ({ [H1]: rowsFor(H1, 2), [H2]: rowsFor(H2, 1) })),
+    });
+    // The version of an empty list for H1: anyone can compute it from the scheme.
+    const emptyList = `1.${createHash('sha256').update(Buffer.from('fc.piv1\0')).update(H1).digest().subarray(0, 16).toString('base64url')}`;
+    for (const pageSize of [1, 2, 200]) {
+      const pages = await batch(harness, { headIds: [H1, H2], pageSize, known: [{ headId: H1, version: emptyList }] });
+      expect(unchangedOf(pages)).toEqual([]);
+      expect(listsOf(pages).map((l) => l.headId)).toEqual([H2]);
+    }
+  });
+
   it('answers a known entry whose id resolves to another head (a merged id) in full, under the head', async () => {
     harness = await start({ respondImages: spineOf(() => ({ [H1]: rowsFor(H1, 2) }), { [MERGED]: H1 }) });
     const v = versionsOf(await batch(harness, { headIds: [H1] }));
@@ -500,24 +514,127 @@ describe('rule A: where a call starts and stops', () => {
     ]);
   });
 
-  it('sends the call\'s only head split, with no version, when the read bound comes before its end', async () => {
-    // 18 rows no client may fetch (not under the media base), then one it may: 19 spine reads at page size 1.
+  it('reads on past the read bound until the call\'s first head ends, so a head that fits page_size stays whole', async () => {
+    // 18 rows no client may fetch (not under the media base), then one it may: 19 spine rows at page size 1.
     const hidden = Array.from({ length: 18 }, (_, i) => ({ role: 'gallery', primary: false, derivativeSha256: hex(`hidden:${i}`), url: 'https://elsewhere.test/x' }));
     harness = await start({ respondImages: spineOf(() => ({ [H1]: [...hidden, row('b', { primary: true })], [H2]: [row('d', { primary: true })] })) });
     const pages = await batch(harness, { headIds: [H1, H2], pageSize: 1, known: [{ headId: H2, version: STALE }] });
-    expect(pages.map((p) => (p.products ?? []).map((l) => [l.headId, l.images.length, (l.version ?? '') !== '']))).toEqual([
-      [],
-      [[H1, 1, false]],
+    expect(pages.map((p) => (p.products ?? []).map((l) => [l.headId, l.images.length, l.version === expectedVersion(l)]))).toEqual([
+      [[H1, 1, true]],
       [[H2, 1, true]],
     ]);
-    expect(harness.lines.filter((l) => l['msg'] === 'image lists versioned').map((l) => l['split_heads'])).toEqual([1, 0, 0]);
+    const counts = harness.lines.filter((l) => l['msg'] === 'image lists versioned');
+    expect(counts.map((l) => [l['split_heads'], l['extra_reads'], l['capped_heads']])).toEqual([[0, 1, 0], [0, 0, 0]]);
+    // 16 reads at page size 1, one long read at 200, and one read that re-aligns the cut for any replica.
+    expect(harness.spine.imageCalls.slice(0, 18).map((c) => c.request.pageSize)).toEqual([...Array(16).fill(1), 200, 3]);
+  });
 
-    // Its rest, read in another call, is never unchanged, even when what it sends equals the whole list's version.
-    const whole = versionsOf(await batch(harness, { headIds: [H1, H2], pageSize: 200 }));
-    expect(Object.keys(whole)).toEqual([H1, H2]);
-    const again = await batch(harness, { headIds: [H1, H2], pageSize: 1, known: knownOf(whole) });
-    expect(unchangedOf(again)).toEqual([H2]);
-    expect(listsOf(again).map((l) => [l.headId, l.images.length, (l.version ?? '') !== ''])).toEqual([[H1, 1, false]]);
+  it('marks no cut at a withheld row, and refuses to cut where the spine changed under its re-aligning read', async () => {
+    const hidden = Array.from({ length: 18 }, (_, i) => ({ role: 'gallery', primary: false, derivativeSha256: hex(`hidden:${i}`), url: 'https://elsewhere.test/x' }));
+    const lists = (): Lists => ({ [H1]: [...hidden, row('b', { primary: true })], [H2]: [row('d', { primary: true }), row('e')] });
+    let shrink = false;
+    const spine = spineOf(lists);
+    harness = await start({
+      restrictions: sourceOf([r('t1', 'image', sha('d'), 'no_display')]),
+      respondImages: (c) => (shrink && c.request.pageSize === 3 ? page([], '') : spine(c)),
+    });
+    const known = [{ headId: H2, version: STALE }];
+    const pages = await batch(harness, { headIds: [H1, H2], pageSize: 1, known });
+    // H2's first row is withheld, so the cut before it carries no mark and H2 is not known whole (rule A).
+    expect(pages.map((p) => (p.products ?? []).map((l) => [l.headId, l.images.length, (l.version ?? '') !== '']))).toEqual([
+      [[H1, 1, true]],
+      [[H2, 1, false]],
+    ]);
+    shrink = true;
+    await expect(call(harness, { headIds: [H1, H2], pageSize: 1, known })).rejects.toMatchObject({ code: 'unavailable' });
+  });
+
+  it('splits the first head only at MAX_FIRST_HEAD_READS, with no version, and a later call carries on', async () => {
+    // A head of 20,000 rows no client may fetch (more than 16 + 64 x 200), then a head with one it may.
+    const END = 20_000;
+    // Its primary (row 0) is one no client may fetch, and its last row is one it may: that row is owed the primary.
+    const hiddenRow = (i: number): Row =>
+      i === END - 1
+        ? row('f')
+        : { role: 'gallery', primary: i === 0, derivativeSha256: hex(`h:${i}`), url: 'https://elsewhere.test/x' };
+    const long = (call: { request: { pageSize: number; pageToken: string } }) => {
+      const offset = call.request.pageToken === '' ? 0 : Number(call.request.pageToken);
+      const size = call.request.pageSize;
+      const rows: { productId: string; images: Row[] }[] = [];
+      for (let i = offset; i < Math.min(offset + size, END + 1); i += 1) {
+        const [head, r] = i < END ? [H1, hiddenRow(i)] : [H2, row('d', { primary: true })];
+        const last = rows[rows.length - 1];
+        if (last !== undefined && last.productId === head) last.images.push(r);
+        else rows.push({ productId: head, images: [r] });
+      }
+      return page(rows, offset + size <= END ? String(offset + size) : '');
+    };
+    harness = await start({ respondImages: long });
+    const known = [{ headId: H2, version: STALE }];
+    const first = await call(harness, { headIds: [H1, H2], pageSize: 1, known });
+    expect(first.products ?? []).toEqual([]);
+    // Cut at a spine page start (k = 0: any replica resumes it exactly), carrying H1's owed primary.
+    expect(JSON.parse(Buffer.from(first.nextPageToken!.slice(3), 'base64url').toString('utf8'))).toEqual({
+      s: String(16 + MAX_FIRST_HEAD_READS * 200),
+      k: 0,
+      n: 1,
+      p: [H1],
+    });
+    expect(harness.spine.imageCalls).toHaveLength(16 + MAX_FIRST_HEAD_READS);
+    expect(harness.lines.filter((l) => l['msg'] === 'image lists versioned').map((l) => [l['split_heads'], l['extra_reads'], l['capped_heads']])).toEqual([
+      [1, MAX_FIRST_HEAD_READS, 1],
+    ]);
+    // The rest of H1 is not whole in any later call: it is never versioned, and the batch ends with H2 whole.
+    const pages: WirePage[] = [first];
+    let token = first.nextPageToken!;
+    while (token !== '') {
+      const p = await call(harness, { headIds: [H1, H2], pageSize: 1, known, pageToken: token });
+      expect(p.nextPageToken).not.toBe(token);
+      pages.push(p);
+      token = p.nextPageToken ?? '';
+    }
+    // H1's rest is sent with no version, its one image promoted across the split; H2 is whole.
+    expect(listsOf(pages).map((l) => [l.headId, l.images.map((i) => `${i.derivativeId[0]}${i.primary === true ? '*' : ''}`), l.version ?? ''])).toEqual([
+      [H1, ['f*'], ''],
+      [H2, ['d*'], expectedVersion(listsOf(pages)[1]!)],
+    ]);
+  });
+
+  it.each([6_000, 2_600])('keeps every head that fits page_size whole when each spine read costs %i ms of the budget', async (step) => {
+    const sizes = [1, 3, 4, 9, 2, 5];
+    const heads = Array.from({ length: 12 }, (_, i) => headId(9000 + i));
+    const lists = Object.fromEntries(heads.map((h, i) => [h, rowsFor(h, sizes[i % 6]!)]));
+    let t = NOW.getTime();
+    harness = await start({ respondImages: spineOf(() => lists), now: () => new Date((t += step)) });
+    for (const pageSize of [1, 2, 4, 8]) {
+      const pages = await batch(harness, { headIds: heads, pageSize, known: heads.map((h) => ({ headId: h, version: STALE })) });
+      expect(rowsOf(pages)).toEqual(heads.flatMap((h) => lists[h]!.map((x) => `${h}:${x.derivativeSha256}`)));
+      for (const h of heads) {
+        const parts = listsOf(pages).filter((l) => l.headId === h);
+        if (lists[h]!.length > pageSize) continue;
+        expect(parts, `ps=${pageSize} ${h}`).toHaveLength(1);
+        expect(parts[0]!.version).toBe(expectedVersion(parts[0]!));
+      }
+    }
+  });
+
+  it('a head over page_size is split, and every cut it leaves resumes on any replica (k within page_size)', async () => {
+    let t = NOW.getTime();
+    const lists = (): Lists => ({ [H1]: rowsFor(H1, 3), [H2]: rowsFor(H2, 9), [H3]: rowsFor(H3, 2) });
+    harness = await start({ respondImages: spineOf(lists), now: () => new Date((t += 6_000)) });
+    const plain = rowsOf(await batch(harness, { headIds: [H1, H2, H3], pageSize: 2 }));
+    const pages = await batch(harness, { headIds: [H1, H2, H3], pageSize: 4, known: [{ headId: H3, version: STALE }] });
+    expect(rowsOf(pages)).toEqual(plain);
+    for (const p of pages.slice(0, -1)) {
+      const tok = p.nextPageToken!;
+      if (!tok.startsWith('c1.')) continue;
+      const c = JSON.parse(Buffer.from(tok.slice(3), 'base64url').toString('utf8')) as { k: number; n?: number };
+      expect(c.k).toBeLessThan(4);
+      expect(c.n ?? 4).toBe(4);
+    }
+    expect(listsOf(pages).filter((l) => l.headId !== H2).every((l) => l.version === expectedVersion(l))).toBe(true);
+    // The budget sent the first heads into long reads, and their cuts were re-aligned to page_size.
+    expect(harness.spine.imageCalls.some((c) => c.request.pageSize === 200)).toBe(true);
   });
 
   it('keeps its place when its time budget is spent before it reads a row', async () => {
@@ -530,8 +647,34 @@ describe('rule A: where a call starts and stops', () => {
     expect(first.products ?? []).toEqual([]);
     const rest = await batch(harness, { headIds: [H1, H2], pageSize: 2, known });
     const after = await call(harness, { headIds: [H1, H2], pageSize: 2, known, pageToken: first.nextPageToken! });
-    expect((after.products ?? []).map((l) => [l.headId, (l.version ?? '') !== ''])).toEqual([[H2, true]]);
+    // No row was read, so nothing marks the next page's first row as a head's first: no version (rule A).
+    expect((after.products ?? []).map((l) => [l.headId, (l.version ?? '') !== ''])).toEqual([[H2, false]]);
     expect(listsOf(rest).map((l) => l.headId)).toEqual([H1, H2]);
+  });
+
+  it('never versions part of a head when a row ahead of a cut between heads is gone by the next call', async () => {
+    const lists: Lists = { [H1]: rowsFor(H1, 2), [H2]: rowsFor(H2, 2), [H3]: rowsFor(H3, 3) };
+    harness = await start({ respondImages: spineOf(() => lists) });
+    const known = [H1, H2, H3].map((h) => ({ headId: h, version: STALE }));
+    const p1 = await call(harness, { headIds: [H1, H2, H3], pageSize: 4, known });
+    expect((p1.products ?? []).map((l) => l.headId)).toEqual([H1, H2]);
+    lists[H1] = lists[H1]!.slice(1); // the spine's rows shift left by one under the token
+    const p2 = await call(harness, { headIds: [H1, H2, H3], pageSize: 4, known, pageToken: p1.nextPageToken! });
+    const h3 = (p2.products ?? []).find((l) => l.headId === H3)!;
+    expect(h3.images).toHaveLength(2);
+    expect(h3.version ?? '').toBe('');
+  });
+
+  it('neither repeats rows nor versions a repeat when page_size changes between pages', async () => {
+    const lists: Lists = { [H1]: rowsFor(H1, 3), [H2]: rowsFor(H2, 3), [H3]: rowsFor(H3, 6) };
+    harness = await start({ respondImages: spineOf(() => lists) });
+    const known = [{ headId: H3, version: STALE }];
+    const pages = [await call(harness, { headIds: [H1, H2, H3], pageSize: 8, known })];
+    while ((pages[pages.length - 1]!.nextPageToken ?? '') !== '') {
+      pages.push(await call(harness, { headIds: [H1, H2, H3], pageSize: 4, known, pageToken: pages[pages.length - 1]!.nextPageToken! }));
+    }
+    expect(rowsOf(pages)).toEqual([H1, H2, H3].flatMap((h) => rowsFor(h, h === H3 ? 6 : 3).map((x) => `${h}:${x.derivativeSha256}`)));
+    for (const l of listsOf(pages)) if ((l.version ?? '') !== '') expect(listsOf(pages).filter((m) => m.headId === l.headId)).toHaveLength(1);
   });
 
   it.each([{ b: false }, { b: 'yes' }, { b: 1 }])('refuses a token whose head-boundary mark is %o', async (mark) => {
@@ -624,6 +767,36 @@ describe('logs: counts only', () => {
     expect(counts[0]).toMatchObject({ known: 2, unchanged: 1, sent_heads: 2, sent_rows: 4, split_heads: 0 });
     const text = JSON.stringify(harness.lines.filter((l) => l['msg'] !== 'display restriction withheld' && l['msg'] !== 'display evaluated'));
     for (const secret of [v[H1]!, STALE, H1, H3]) expect(text).not.toContain(secret);
+  });
+});
+
+describe('logs: denials inside an unchanged head', () => {
+  it('still logs each denial of an unchanged head, once', async () => {
+    harness = await start({
+      restrictions: sourceOf([r('t1', 'image', hex(`${H1}:1`), 'no_display')]),
+      respondImages: spineOf(() => ({ [H1]: rowsFor(H1, 3), [H2]: rowsFor(H2, 1) })),
+    });
+    const v = versionsOf(await batch(harness, { headIds: [H1, H2] }));
+    const plainDenials = harness.lines.filter((l) => l['msg'] === 'display restriction withheld').length;
+    expect(plainDenials).toBe(1);
+    harness.lines.length = 0;
+    const pages = await batch(harness, { headIds: [H1, H2], known: knownOf(v) });
+    expect(unchangedOf(pages)).toEqual([H1, H2]);
+    expect(harness.lines.filter((l) => l['msg'] === 'display restriction withheld')).toHaveLength(1);
+  });
+});
+
+describe('DISPLAY RESTRICTIONS: a withheld primary across a versioned split', () => {
+  it('promotes the head\'s first shown image when the withheld primary was the only row read before the call stopped', async () => {
+    let t = NOW.getTime();
+    harness = await start({
+      restrictions: sourceOf([r('t1', 'image', hex(`${H1}:0`), 'no_display')]),
+      respondImages: spineOf(() => ({ [H1]: rowsFor(H1, 3), [H2]: rowsFor(H2, 1) })),
+      now: () => new Date((t += 6_000)),
+    });
+    const pages = await batch(harness, { headIds: [H1, H2], pageSize: 1, known: [{ headId: H2, version: STALE }] });
+    const h1 = listsOf(pages).filter((l) => l.headId === H1).flatMap((l) => l.images.map((i) => `${i.derivativeId}${i.primary === true ? '*' : ''}`));
+    expect(h1).toEqual([`${hex(`${H1}:1`)}*`, hex(`${H1}:2`)]);
   });
 });
 
