@@ -83,11 +83,43 @@
 // per long edge (the first the spine listed), at most MAX_IMAGE_TIERS (the
 // smallest). The address travels as the 32 raw bytes and no URL is sent.
 // Tiers are sent only with MEDIA_IMAGE_TIERS=on; unset, blank or off sends none.
+//
+// LIST VERSIONS (contract 0.11.0, catalog.proto rules A-G). Every head whose
+// WHOLE list for this caller is in one response gets a version: "1." and the
+// base64url of the first 16 bytes of SHA-256 over "fc.piv1\0", the head id and,
+// for each image as sent, its length (u32 big-endian) and toBinary(image). It
+// is taken after every decision, so a withheld image or mask is never in it
+// (rule E). A head is whole when this call read its first row (the first call
+// of a batch, a row after another head's on the same read, or the row a token
+// cut between heads marked, while that row is still there) and its last
+// (another head's row, or the spine's end). Without `known` the pages are cut
+// exactly as before and a head that spans pages has no version.
+// With `known` (VERSIONED MODE, rule B) each head is read to its end before it
+// is placed: unchanged (its version equals the known one: named, not sent),
+// sent whole, absent (nothing shown, rule C), or left for the next page when
+// it does not fit the page_size rows left. Only a head over page_size is sent
+// split, with no version. A cut between heads is the coordinator's token with
+// `b: true` and `r`, a short hash of the head and its first row's derivative
+// id, set only when that row is shown to the caller; the next call honours `b`
+// only while the row at the cut still bears that mark. Such a call reads up to
+// MAX_VERSIONED_SPINE_READS spine pages within VERSIONED_READ_BUDGET_MS, at
+// the client's page_size. When that runs out with the call's first head still
+// open, the call reads on at MAX_IMAGE_PAGE rows a read until that head ends,
+// for at most MAX_FIRST_HEAD_READS reads (about 12,800 rows; a longer head, or
+// a spine that never ends, is split there, with no version). Every token's
+// `k` counts rows of a page read at the request's page_size (`n` records it):
+// a cut inside a page read at another size is re-aligned first by reading that
+// page at exactly k rows and cutting at the spine's next token, so an older
+// replica, which knows neither `n` nor the long read, resumes at the same row.
+// A versioned call logs one line of counts, never a head id or a version. A
+// head's denials are logged when it is placed, so a head read twice is logged
+// once.
 // ============================================================================
 import { Code, ConnectError, type ConnectRouter, type HandlerContext } from '@connectrpc/connect';
 import { decideDisplay, PrimaryPromoter, type DisplayDecision, type ViewerContext } from '../display/restrictions.js';
 import { NO_DISPLAY_RESTRICTIONS, type DisplayRestrictionSet, type DisplayRestrictionSource, type HeadResolver } from '../display/source.js';
-import { create } from '@bufbuild/protobuf';
+import { createHash } from 'node:crypto';
+import { create, toBinary } from '@bufbuild/protobuf';
 import { BinaryReader, BinaryWriter, WireType } from '@bufbuild/protobuf/wire';
 import {
   CardTextSchema,
@@ -111,6 +143,7 @@ import {
   type GetProductsResponse,
   type ImageMask,
   type ImageTier,
+  type KnownImageList,
   type ProductCard,
   type ProductImage,
   type ProductImages,
@@ -268,7 +301,23 @@ export interface CatalogRoutesDeps {
    * link or to anyone sets its own; the golden lists run through here in each of the three.
    */
   viewerContext?: ViewerContext;
+  /** Where a versioned call's counts are logged; registerConnect points it at the app's logger. */
+  listLog?: ListLog;
 }
+
+/** One versioned GetProductImages call, as counts only: never a head id or a version. */
+export interface ListVersionEvent {
+  known: number;
+  unchanged: number;
+  sent_heads: number;
+  sent_rows: number;
+  split_heads: number;
+  /** Spine reads past the bound to finish the call's first head (rule B). */
+  extra_reads: number;
+  /** 1 when that head ran to MAX_FIRST_HEAD_READS and was split there. */
+  capped_heads: number;
+}
+export type ListLog = (event: ListVersionEvent, message: string) => void;
 
 /** A denial at info with its rules; an evaluation that withheld nothing at debug. */
 export type DisplayLog = (level: 'info' | 'debug', event: DisplayEvent, message: string) => void;
@@ -582,6 +631,8 @@ const pixels = (raw: unknown): number => {
 /** One spine image row, in the spine's order: the derivative a client may fetch, or null when it may not. */
 export interface ImageRow {
   headId: string;
+  /** The spine's derivative id for the row as it came ('' when it sent none): which row this is, never sent. */
+  key: string;
   /** null = not a derivative under the media base: never sent, and a primary so lost is replaced. */
   image: ProductImage | null;
   /** The spine marked the row its product's primary. */
@@ -644,8 +695,10 @@ export function readImageRows(json: string, mediaBaseUrl: string, sendTiers = fa
       // A mask is sized from its derivative, so the derivative's long edge bounds both ladders.
       const longEdge = knownLongEdge(pixels(img?.['width']), pixels(img?.['height']));
       const tiers: TierReader = (raw) => (sendTiers ? tiersOf(raw, mediaBaseUrl, longEdge) : []);
+      const key = img?.['derivativeSha256'];
       out.push({
         headId,
+        key: typeof key === 'string' ? key : '',
         image: img === null ? null : toProductImage(img, mediaBaseUrl, tiers),
         primary: img?.['primary'] === true,
         sources: img === null ? null : sourcesOf(img['sources']),
@@ -844,6 +897,11 @@ export function spineHeadResolver(spineRead: SpineCatalog | null, now: () => Dat
 // the image page token (see the header): the spine's own, or the coordinator's
 // ---------------------------------------------------------------------------
 export const MAX_SPINE_IMAGE_READS = 4;
+/** A versioned call (LIST VERSIONS rule B) sends little, so it may read more, within a time budget. */
+export const MAX_VERSIONED_SPINE_READS = 16;
+export const VERSIONED_READ_BUDGET_MS = 5_000;
+/** Past that bound, the reads (of MAX_IMAGE_PAGE rows) a versioned call's first head may take to end. */
+export const MAX_FIRST_HEAD_READS = 64;
 const DEFAULT_IMAGE_PAGE = 50;
 const MAX_IMAGE_PAGE = 200;
 const IMAGE_TOKEN_PREFIX = 'c1.';
@@ -855,6 +913,56 @@ interface ImageCursor {
   k: number;
   /** Products owed a primary. */
   p: string[];
+  /** The cursor is at a head's first row (issued between heads); absent = not known to be. */
+  b?: true;
+  /** With b: the mark of that row (rowMark). b holds only while the row at k still bears it. */
+  r?: string;
+  /** The page size page s was read at, when it was not the request's: k counts rows of that page. */
+  n?: number;
+}
+
+/**
+ * Which row a cut between heads stopped at: a short hash of the head and the row's derivative id, so
+ * the next call can tell the row at k is still that head's first. Only a row shown to the caller is
+ * ever marked, so a token never carries a trace of a withheld image.
+ */
+const rowMark = (row: ImageRow): string =>
+  createHash('sha256').update(`fc.cut1\0${row.headId}\0${row.key}`, 'utf8').digest().subarray(0, 12).toString('base64url');
+
+// ---------------------------------------------------------------------------
+// LIST VERSIONS (see the header)
+// ---------------------------------------------------------------------------
+const LIST_VERSION_SCHEME = Buffer.from('fc.piv1\0', 'utf8');
+/** Rule F: 1 to 64 printable ASCII characters. */
+const VERSION_TEXT = /^[\x21-\x7e]{1,64}$/;
+
+/** The version of one head's whole list, exactly as sent (rule E). */
+export function listVersion(headId: string, images: readonly ProductImage[]): string {
+  const hash = createHash('sha256');
+  hash.update(LIST_VERSION_SCHEME);
+  hash.update(headId, 'utf8');
+  const length = Buffer.alloc(4);
+  for (const image of images) {
+    const bytes = toBinary(ProductImageSchema, image);
+    length.writeUInt32BE(bytes.length);
+    hash.update(length);
+    hash.update(bytes);
+  }
+  return `1.${hash.digest().subarray(0, 16).toString('base64url')}`;
+}
+
+/** known -> head id -> version, or INVALID_ARGUMENT for anything rule F refuses. No value is echoed. */
+function knownLists(known: readonly KnownImageList[], ids: readonly string[]): Map<string, string> {
+  if (known.length > MAX_CATALOG_REFS) throw invalid(`at most ${MAX_CATALOG_REFS} known entries per call`);
+  const asked = new Set(ids);
+  const out = new Map<string, string>();
+  for (const k of known) {
+    if (!asked.has(k.headId)) throw invalid('each known entry must name a head in head_ids, exactly as head_ids names it');
+    if (out.has(k.headId)) throw invalid('known must name each head at most once');
+    if (!VERSION_TEXT.test(k.version)) throw invalid('each known version must be 1 to 64 printable ASCII characters');
+    out.set(k.headId, k.version);
+  }
+  return out;
 }
 
 const badToken = (): ConnectError => invalid('page_token was not issued for this batch');
@@ -868,19 +976,22 @@ function decodeImageToken(token: string): ImageCursor {
     throw badToken();
   }
   const c = asObject(parsed);
-  const { s, k, p } = c ?? {};
+  const { s, k, p, b, r, n } = c ?? {};
   if (
     typeof s !== 'string' ||
     typeof k !== 'number' || !Number.isSafeInteger(k) || k < 0 ||
-    !Array.isArray(p) || p.length > MAX_CATALOG_REFS || !p.every((h) => typeof h === 'string')
+    !Array.isArray(p) || p.length > MAX_CATALOG_REFS || !p.every((h) => typeof h === 'string') ||
+    (b !== undefined && b !== true) ||
+    (r !== undefined && typeof r !== 'string') ||
+    (n !== undefined && (typeof n !== 'number' || !Number.isSafeInteger(n) || n < 1 || n > MAX_IMAGE_PAGE))
   ) {
     throw badToken();
   }
-  return { s, k, p: p as string[] };
+  return { s, k, p: p as string[], ...(b === true ? { b } : {}), ...(typeof r === 'string' ? { r } : {}), ...(typeof n === 'number' ? { n } : {}) };
 }
 
 function encodeImageToken(c: ImageCursor): string {
-  if (c.k === 0 && c.p.length === 0) return c.s;
+  if (c.k === 0 && c.p.length === 0 && c.b !== true) return c.s;
   return IMAGE_TOKEN_PREFIX + Buffer.from(JSON.stringify(c), 'utf8').toString('base64url');
 }
 
@@ -1070,6 +1181,7 @@ export function createCatalogRoutes(deps: CatalogRoutesDeps): (router: ConnectRo
 
   const restrictionSource = deps.restrictions ?? NO_DISPLAY_RESTRICTIONS;
   const displayLog: DisplayLog = deps.displayLog ?? (() => {});
+  const listLog: ListLog = deps.listLog ?? (() => {});
   // Every CatalogService call is the signed-in user in their own views (catalog.proto).
   const context: ViewerContext = deps.viewerContext ?? 'owner';
 
@@ -1087,8 +1199,10 @@ export function createCatalogRoutes(deps: CatalogRoutesDeps): (router: ConnectRo
     else displayLog('info', event, 'display restriction withheld');
   };
 
-  const decide = (row: ImageRow, set: DisplayRestrictionSet): boolean => {
-    if (row.image === null) return false;
+  /** Whether the row is shown; its decision is applied to its image, and logged by `log`. */
+  const decide = (row: ImageRow, set: DisplayRestrictionSet): { shown: boolean; log: () => void } => {
+    if (row.image === null) return { shown: false, log: () => {} };
+    const image = row.image;
     const decision = decideDisplay(
       {
         imageId: row.image.derivativeId,
@@ -1100,9 +1214,8 @@ export function createCatalogRoutes(deps: CatalogRoutesDeps): (router: ConnectRo
       set.restrictions,
       context,
     );
-    logDecision(row, row.image, decision);
-    if (decision.image) presentImage(row.image, row, decision);
-    return decision.image;
+    if (decision.image) presentImage(image, row, decision);
+    return { shown: decision.image, log: () => logDecision(row, image, decision) };
   };
 
   const getProductImages = async (
@@ -1110,10 +1223,11 @@ export function createCatalogRoutes(deps: CatalogRoutesDeps): (router: ConnectRo
     ctx: HandlerContext,
   ): Promise<GetProductImagesResponse> => {
     const ids = headIds(request.headIds);
+    const known = knownLists(request.known, ids);
     // Images off: nothing to show, so nothing to ask — not even OpenFGA.
     if (deps.mediaBaseUrl === null) return create(GetProductImagesResponseSchema, {});
     const mediaBaseUrl = deps.mediaBaseUrl;
-    let cursor = decodeImageToken(request.pageToken);
+    const cursor = decodeImageToken(request.pageToken);
     const client = spine();
     let set: DisplayRestrictionSet;
     try {
@@ -1124,32 +1238,76 @@ export function createCatalogRoutes(deps: CatalogRoutesDeps): (router: ConnectRo
     }
     const assertion = await assertionFor(ctx);
     const want = imagePageSize(request.pageSize);
-    const promoter = new PrimaryPromoter(cursor.p);
-    const products: ProductImages[] = [];
-    let count = 0;
-
-    for (let reads = 1; ; reads += 1) {
+    const read = async (at: string, size: number): Promise<{ rows: ImageRow[]; next: string }> => {
       let upstream: { imagesJson: string; nextPageToken: string };
       try {
-        upstream = await client.getProductImages(ids, now().toISOString(), assertion, {
-          pageSize: want,
-          pageToken: cursor.s,
-        });
+        upstream = await client.getProductImages(ids, now().toISOString(), assertion, { pageSize: size, pageToken: at });
       } catch (err) {
         throw relay(err);
       }
       const rows = readImageRows(upstream.imagesJson, mediaBaseUrl, deps.imageTiers ?? false);
       if (rows === null) throw unreadable('images');
+      return { rows, next: upstream.nextPageToken };
+    };
+    // The batch's first call, or a token cut between heads whose row at k is still the one it marked.
+    const atHead = (rows: readonly ImageRow[]): boolean => {
+      if (request.pageToken === '') return true;
+      const row = rows[cursor.k];
+      return cursor.b === true && row !== undefined && rowMark(row) === cursor.r;
+    };
+    const page: ImagePage = { set, want, cursor, atHead, read };
+    return known.size === 0 ? plainPage(page) : versionedPage(page, known);
+  };
+
+  interface ImagePage {
+    set: DisplayRestrictionSet;
+    want: number;
+    cursor: ImageCursor;
+    /** Whether the row at the cursor, on the call's first read, is known to be a head's first row. */
+    atHead: (rows: readonly ImageRow[]) => boolean;
+    read: (at: string, size: number) => Promise<{ rows: ImageRow[]; next: string }>;
+  }
+  /**
+   * Whether rows[j] is the first row of its head: after another head's row on the same read, or, at the
+   * cursor of the call's first read, as `atHead` says. Row 0 of any later read is never known to be.
+   */
+  const startsHead = (rows: readonly ImageRow[], j: number, atHead: boolean): boolean =>
+    j > 0 ? rows[j - 1]!.headId !== rows[j]!.headId : atHead;
+
+  // Without known: rows cut as before 0.11.0 (rule B); a head read whole in this call gets its version (rule A).
+  const plainPage = async ({ set, want, cursor: first, atHead: headAt, read }: ImagePage): Promise<GetProductImagesResponse> => {
+    let cursor = first;
+    // The first read is at the size its page was cut at, so k counts the same rows.
+    let size = first.n ?? want;
+    const promoter = new PrimaryPromoter(cursor.p);
+    const products: ProductImages[] = [];
+    let count = 0;
+    // The head being read, and whether its first row was read in this call.
+    let open: { headId: string; whole: boolean } | null = null;
+    const ended = (): void => {
+      const last = products[products.length - 1];
+      if (open !== null && open.whole && last !== undefined && last.headId === open.headId) last.version = listVersion(last.headId, last.images);
+    };
+
+    for (let reads = 1; ; reads += 1) {
+      const { rows, next } = await read(cursor.s, size);
+      const atHead = reads === 1 && headAt(rows);
 
       for (let j = cursor.k; j < rows.length; j += 1) {
+        const row = rows[j]!;
+        if (open === null || open.headId !== row.headId) {
+          ended();
+          open = { headId: row.headId, whole: open !== null || startsHead(rows, j, atHead) };
+        }
         if (count === want) {
           return create(GetProductImagesResponseSchema, {
             products,
-            nextPageToken: encodeImageToken({ s: cursor.s, k: j, p: promoter.pending() }),
+            nextPageToken: encodeImageToken({ s: cursor.s, k: j, p: promoter.pending(), ...(size !== want ? { n: size } : {}) }),
           });
         }
-        const row = rows[j]!;
-        const primary = promoter.admit(row.headId, row.primary, decide(row, set));
+        const decided = decide(row, set);
+        decided.log();
+        const primary = promoter.admit(row.headId, row.primary, decided.shown);
         if (primary === null) continue;
         const image = row.image!;
         image.primary = primary;
@@ -1159,13 +1317,176 @@ export function createCatalogRoutes(deps: CatalogRoutesDeps): (router: ConnectRo
         count += 1;
       }
 
-      if (upstream.nextPageToken === '') return create(GetProductImagesResponseSchema, { products, nextPageToken: '' });
-      cursor = { s: upstream.nextPageToken, k: 0, p: [] };
+      if (next === '') {
+        ended();
+        return create(GetProductImagesResponseSchema, { products, nextPageToken: '' });
+      }
+      cursor = { s: next, k: 0, p: [] };
+      size = want;
       if (count === want || reads >= MAX_SPINE_IMAGE_READS) {
         return create(GetProductImagesResponseSchema, {
           products,
           nextPageToken: encodeImageToken({ s: cursor.s, k: 0, p: promoter.pending() }),
         });
+      }
+    }
+  };
+
+  /** A head read in a versioned call, not yet placed on the page. */
+  interface OpenHead {
+    headId: string;
+    images: ProductImage[];
+    logs: (() => void)[];
+    /** Where its first row read in this call is: the spine page, the size it was read at, the row. */
+    at: { s: string; n: number; k: number };
+    /** Its first row was read in this call. */
+    whole: boolean;
+    /** The call read no head before it. */
+    first: boolean;
+    /** The mark of its first row when that row is shown to the caller (rowMark), else null. */
+    mark: string | null;
+  }
+
+  // With known (rule B): pages cut only between heads, unchanged heads named, not sent.
+  const versionedPage = async ({ set, want, cursor: first, atHead: headAt, read }: ImagePage, known: ReadonlyMap<string, string>): Promise<GetProductImagesResponse> => {
+    const started = now().getTime();
+    let cursor = first;
+    let size = first.n ?? want;
+    const promoter = new PrimaryPromoter(cursor.p);
+    const products: ProductImages[] = [];
+    const unchanged: string[] = [];
+    let sentRows = 0;
+    let splitHeads = 0;
+    let open: OpenHead | null = null;
+
+    // Spine reads past the bound for the call's first head, and whether they reached MAX_FIRST_HEAD_READS.
+    let extraReads = 0;
+    let cappedHeads = 0;
+
+    const answer = (nextPageToken: string): GetProductImagesResponse => {
+      listLog(
+        {
+          known: known.size,
+          unchanged: unchanged.length,
+          sent_heads: products.length,
+          sent_rows: sentRows,
+          split_heads: splitHeads,
+          extra_reads: extraReads,
+          capped_heads: cappedHeads,
+        },
+        'image lists versioned',
+      );
+      return create(GetProductImagesResponseSchema, { products, nextPageToken, unchangedHeadIds: unchanged });
+    };
+    /**
+     * A cut at row k of page s, read at size n, as a token. A page read at the request's page_size is
+     * cut as it is: an older replica, which knows no `n`, reads the same rows at the same k. A page read
+     * at another size (the first head's long read, or a client that changed page_size) is first
+     * re-aligned: page s read at size k ends exactly at the cut, so its next spine token starts there,
+     * and the token is that spine token with k = 0, which every replica reads alike.
+     */
+    const cutAt = async (s: string, n: number, k: number, extra: Pick<ImageCursor, 'p' | 'b' | 'r'>): Promise<string> => {
+      if (n === want || k === 0) return encodeImageToken({ s, k, n, ...extra });
+      const { next } = await read(s, k);
+      // The spine ended inside rows it had just sent: it changed under the read, and only a retry is safe.
+      if (next === '') throw new ConnectError('spine read is unavailable', Code.Unavailable);
+      return encodeImageToken({ s: next, k: 0, ...extra });
+    };
+    const send = (h: OpenHead, version: string): void => {
+      for (const log of h.logs) log();
+      if (h.images.length === 0) return; // nothing shown: absent, never unchanged (rule C)
+      products.push(create(ProductImagesSchema, { headId: h.headId, images: h.images, version }));
+      sentRows += h.images.length;
+    };
+    /** A head read to its end: placed, or false when it does not fit the rows left on this page. */
+    const place = (h: OpenHead): boolean => {
+      const version = h.whole && h.images.length > 0 ? listVersion(h.headId, h.images) : '';
+      if (version !== '' && known.get(h.headId) === version) {
+        for (const log of h.logs) log();
+        unchanged.push(h.headId);
+        return true;
+      }
+      if (sentRows + h.images.length > want) return false;
+      send(h, version);
+      return true;
+    };
+    /**
+     * Cut before a head this call read but did not place: the next call reads it from its first row,
+     * and versions it only while that row is still the one marked here. A head whose first row is not
+     * shown carries no mark, so the next call does not version it (rule A, the safe direction).
+     */
+    const before = async (h: OpenHead): Promise<GetProductImagesResponse> =>
+      answer(await cutAt(h.at.s, h.at.n, h.at.k, h.mark === null ? { p: [] } : { p: [], b: true, r: h.mark }));
+    /** The call's first head cannot be placed whole: send what is read of it, with no version (rule A). */
+    const split = async (h: OpenHead, s: string, n: number, k: number): Promise<GetProductImagesResponse> => {
+      const token = await cutAt(s, n, k, { p: promoter.pending() });
+      send(h, '');
+      splitHeads += 1;
+      return answer(token);
+    };
+    // Past the read bound with the first head still open, the call reads on until that head ends
+    // (rule B: a head that fits page_size is never split), at MAX_IMAGE_PAGE rows a read, for at most
+    // MAX_FIRST_HEAD_READS reads: a head longer than that, or a spine that never ends, is split there.
+    let longRead = false;
+
+    for (let reads = 1; ; reads += 1) {
+      const { rows, next } = await read(cursor.s, size);
+      if (longRead) extraReads += 1;
+      const atHead = reads === 1 && headAt(rows);
+
+      for (let j = cursor.k; j < rows.length; j += 1) {
+        const row = rows[j]!;
+        const opens = open === null || open.headId !== row.headId;
+        if (opens) {
+          if (open !== null && !place(open)) return before(open);
+          if (longRead) {
+            // The first head is placed: stop before this one, marked when its first row is shown.
+            const shown = decide(row, set).shown;
+            return answer(await cutAt(cursor.s, size, j, shown ? { p: [], b: true, r: rowMark(row) } : { p: [] }));
+          }
+          open = {
+            headId: row.headId,
+            images: [],
+            logs: [],
+            at: { s: cursor.s, n: size, k: j },
+            whole: open !== null || startsHead(rows, j, atHead),
+            first: open === null,
+            mark: null,
+          };
+        }
+        const h = open!;
+        const decided = decide(row, set);
+        if (opens && decided.shown) h.mark = rowMark(row);
+        if (decided.shown && h.images.length === want) {
+          // Over page_size: the only head that is ever split, and only as the page's first.
+          if (!h.first) return before(h);
+          return split(h, cursor.s, size, j);
+        }
+        h.logs.push(decided.log);
+        const primary = promoter.admit(row.headId, row.primary, decided.shown);
+        if (primary === null) continue;
+        row.image!.primary = primary;
+        h.images.push(row.image!);
+      }
+
+      if (next === '') {
+        if (open !== null && !place(open)) return before(open);
+        return answer('');
+      }
+      cursor = { s: next, k: 0, p: [] };
+      size = want;
+      if (longRead) {
+        if (extraReads >= MAX_FIRST_HEAD_READS) {
+          cappedHeads += 1;
+          return split(open!, cursor.s, want, 0);
+        }
+        size = MAX_IMAGE_PAGE;
+      } else if (reads >= MAX_VERSIONED_SPINE_READS || now().getTime() - started >= VERSIONED_READ_BUDGET_MS) {
+        // The open head's end is not read yet. With no row read, nothing marks the next one: no b.
+        if (open === null) return answer(encodeImageToken({ ...cursor, p: first.p }));
+        if (!open.first) return before(open);
+        longRead = true;
+        size = MAX_IMAGE_PAGE;
       }
     }
   };
