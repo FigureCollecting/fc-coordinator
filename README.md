@@ -845,6 +845,28 @@ LWW whatever its basis; the process serves the import's policy (below). The star
 Status and `next_cursor` answer it while a user's feed is empty, so a client
 that has applied nothing compares equal and is not shown as behind.
 
+## `coordinator.v1` — ReportService (the app's error reports)
+
+`Submit` (`src/report/`, fc-api-contract 0.12.0 `report.proto`) takes one report of a failure in
+the app, behind the same DPoP guard as Sync. It is one more service in the same Connect
+registration, with three options of its own: a 16 KiB body limit (plain or after decompression,
+RESOURCE_EXHAUSTED unread), `ignoreUnknownFields: false` (an unknown JSON key is INVALID_ARGUMENT,
+where Connect's default drops it), and a `requestGate` that applies the limits before the body is
+read: 10 reports an hour from one device, 30 a day from one account, 600 an hour from the pod,
+each a sliding window in this process's memory. Past one, the answer is RESOURCE_EXHAUSTED and one
+`client.report.limited` line names which limit (`report_limit`). The gate runs before Connect's
+interceptor, so a limited line carries the trace of the HTTP request span, not a Connect span.
+
+Every request then goes through the contract's `validateSubmitRequest()`. A refused report is
+INVALID_ARGUMENT with the message `invalid report`, the same for every rule, and one
+`client.report.rejected` line with the rule id (`report_rule`). An accepted one writes one
+`client.report` line whose fields are exactly `reportLogFields()` (the 13 `report_*` keys); a
+repeat of a `report_id` the same device already sent is answered OK and not logged again. The
+de-duplication is per process: each id is kept 17 days in memory (at most 250,000, the oldest
+dropped first), so a restart or a second pod may log one repeat a second time. No line carries the account, the device or any byte of a refused report.
+A binary body Connect cannot parse is answered `internal` ("parse binary: ...") by Connect
+itself, as on every service, before the handler runs.
+
 ## `coordinator.v1` — ImportService (WK-14a/14b: the MFC import and re-import)
 
 `ImportMfcExport` (`src/import/`) reads the export by header (ID and Status

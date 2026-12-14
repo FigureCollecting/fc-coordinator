@@ -23,6 +23,7 @@ import {
 import { createImportHooks } from '../import/answers.js';
 import { resolveImportOccKey } from '../import/occ.js';
 import { createImportRoutes, type ImportRoutesDeps } from '../import/service.js';
+import { createReportRoutes, type ReportRoutesDeps } from '../report/service.js';
 import { createSpineReadClientFromEnv } from '../spine/spineReadClient.js';
 import { createSyncRoutes, MAX_REQUEST_BYTES, type SyncRoutesDeps } from '../sync/service.js';
 import type { SyncPool } from '../sync/store.js';
@@ -53,6 +54,8 @@ export interface ConnectOptions extends CompareRoutesDeps {
   catalog?: CatalogRoutesDeps;
   /** Serve coordinator.v1 ImportService beside Compare, on the same guard and interceptors. */
   import?: ImportRoutesDeps;
+  /** Serve coordinator.v1 ReportService beside Compare, on the same guard and interceptors, with its own limits. */
+  report?: ReportRoutesDeps;
   /**
    * Load the entitlement signing key at registration and log whether minting is
    * on, and name which OpenFGA credential path is configured. Default true: a
@@ -106,6 +109,8 @@ export function productionConnectOptions(pool: SyncPool, env: NodeJS.ProcessEnv 
       restrictions: createDbDisplayRestrictionSource({ db: pool, resolveHeads: spineHeadResolver(spineRead) }),
     },
     import: { db: pool, spineRead, occIdKey: resolveImportOccKey(env) },
+    // The app's error reports: limits and the repeat window in this process's memory, nothing in the pool.
+    report: {},
   };
 }
 
@@ -161,6 +166,11 @@ export function registerConnect(app: FastifyInstance, options: ConnectOptions): 
           ...options.catalog,
         });
   const importRoutes = options.import === undefined ? undefined : createImportRoutes(options.import);
+  // Each report's line goes to the app's logger, with the trace of the request that carried it.
+  const reportRoutes =
+    options.report === undefined
+      ? undefined
+      : createReportRoutes({ log: (level, fields, message) => app.log[level](fields, message), ...options.report });
 
   void app.register(fastifyConnectPlugin, {
     // `prefix` is read by Fastify's register, not by the plugin, which ignores
@@ -171,6 +181,8 @@ export function registerConnect(app: FastifyInstance, options: ConnectOptions): 
       syncRoutes?.(router);
       catalogRoutes?.(router);
       importRoutes?.(router);
+      // Its own readMaxBytes, jsonOptions and requestGate override the ones below for it alone.
+      reportRoutes?.(router);
     },
     // §A.5 rule 3, inbound half: continue the caller's trace and be a span in
     // it, so every log line the handler writes carries the trace tag and the
