@@ -6,10 +6,10 @@
 //   S3  a report the validator refuses: INVALID_ARGUMENT, one fixed message, one rejected line
 //       with the rule id, and its bytes on no line, no span and not in the answer
 //   S3b a body that does not decode: INVALID_ARGUMENT before the handler, its bytes on no line and
-//       no span (Connect's own message may name them back to the caller)
+//       no span; Connect's own message names an unknown key back to the caller, and only to it
 //   S4  unknown fields are refused, in JSON and in binary
 //   S5  the body limit is ReportService's own: 17 KiB refused unread, plain or compressed
-//   S6  a repeat of a report_id from one account is answered OK and logged once
+//   S6  a repeat of a report_id from one device is answered OK and logged once
 //   S7  the device, account and global limits, and the limited answer a connect-web client reads
 //   S8  the route is guarded like every other
 //   S9  no input makes the handler throw
@@ -99,7 +99,7 @@ beforeAll(async () => {
 afterAll(async () => {
   await h?.close();
   await telemetry?.shutdown();
-  // The gateway's fixture (fc-infra KP10/KP11): every report line as the logger wrote it, one per row.
+  // The log-gateway fixture: every report line as the logger wrote it, one per row.
   const out = process.env['REPORT_LINES_OUT'];
   if (out !== undefined && out !== '') {
     const written = lines.filter((l) => (JSON.parse(l) as Line)['msg']?.toString().startsWith('client.report'));
@@ -297,6 +297,14 @@ describe('S3b S4: a body Connect refuses while decoding', () => {
       expectNoCredentials(seen, caller);
     });
   }
+
+  it('an unknown JSON key: Connect names the key back to the caller, and no line or span carries it', async () => {
+    const { res, seen } = await send(JSON.stringify({ report: VECTORS.base, note: 1 }));
+    expect(connectError(res).code).toBe('invalid_argument');
+    expect(connectError(res).message).toContain('key "note" is unknown');
+    expect(seen.text.includes('note')).toBe(false);
+    expect(seen.spans.includes('note')).toBe(false);
+  });
 });
 
 describe('S5: the body limit is ReportService’s own', () => {
