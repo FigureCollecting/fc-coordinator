@@ -154,7 +154,12 @@ export function registerConnect(app: FastifyInstance, options: ConnectOptions): 
   const catalogRoutes =
     options.catalog === undefined
       ? undefined
-      : createCatalogRoutes({ displayLog: (level, event, message) => app.log[level](event, message), ...options.catalog });
+      : createCatalogRoutes({
+          displayLog: (level, event, message) => app.log[level](event, message),
+          // A versioned GetProductImages call's counts (LIST VERSIONS): never a head id or a version.
+          listLog: (event, message) => app.log.info(event, message),
+          ...options.catalog,
+        });
   const importRoutes = options.import === undefined ? undefined : createImportRoutes(options.import);
 
   void app.register(fastifyConnectPlugin, {
