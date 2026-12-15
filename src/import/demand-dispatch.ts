@@ -5,7 +5,8 @@
 // ONE RUN:
 //   - Takes a session advisory lock; a run that finds it held sends nothing ('busy').
 //   - Purges quota rows older than yesterday (every member's, not only the ones who import again).
-//   - Picks at most DEMAND_PER_RUN never-sent rows, oldest first. Unit 1 sends each id ONCE.
+//   - Picks at most DEMAND_PER_RUN never-sent rows, oldest UTC day first, by id within a day. Unit 1
+//     sends each id ONCE.
 //   - Builds each URL from the fixed template and the id, and refuses any URL off DEMAND_URL_SHAPE
 //     before it is sent (the second wall after 0011's CHECK).
 //   - POSTs {url} only: no priority (WARM), no member credential, no member trace; the run is its own
@@ -61,7 +62,7 @@ export function dispatchConfig(env: Env): DispatchConfig {
   } catch {
     throw new DispatchConfigError('SCRAPER_SERVICE_URL');
   }
-  if (!['http:', 'https:'].includes(base.protocol) || base.username !== '' || base.search !== '' || base.hash !== '') {
+  if (!['http:', 'https:'].includes(base.protocol) || base.username !== '' || base.password !== '' || base.search !== '' || base.hash !== '') {
     throw new DispatchConfigError('SCRAPER_SERVICE_URL');
   }
   const per = (env['DEMAND_PER_RUN'] ?? '').trim();
@@ -82,8 +83,8 @@ export interface DispatchCounts {
   off_shape: number;
   /** Why the run ended early, if it did. */
   stopped: 'none' | 'busy' | 'scraper_refused_run' | 'unreachable';
-  /** Never-sent rows first asked for over 24 h ago (the FIFO fairness trigger). */
-  waiting_over_24h: number;
+  /** Never-sent rows first asked for before yesterday, UTC (the FIFO fairness trigger). */
+  waiting_before_yesterday: number;
   quota_rows_purged: number;
 }
 
@@ -111,13 +112,13 @@ export const fetchScrapePost: ScrapePost = async (config, url) => {
 };
 
 const PURGE = "DELETE FROM import_demand_quota WHERE day < (now() AT TIME ZONE 'UTC')::date - 1";
-const PICK = 'SELECT mfc_id FROM mfc_demand WHERE dispatches = 0 ORDER BY first_requested_at, mfc_id LIMIT $1';
+const PICK = 'SELECT mfc_id FROM mfc_demand WHERE dispatches = 0 ORDER BY first_requested_on, mfc_id LIMIT $1';
 const STAMP = "UPDATE mfc_demand SET dispatched_at = now(), dispatches = dispatches + 1, state = 'dispatched' WHERE mfc_id = $1 AND dispatches = 0";
-const WAITING = "SELECT count(*)::integer AS n FROM mfc_demand WHERE dispatches = 0 AND first_requested_at < now() - interval '24 hours'";
+const WAITING = "SELECT count(*)::integer AS n FROM mfc_demand WHERE dispatches = 0 AND first_requested_on < (now() AT TIME ZONE 'UTC')::date - 1";
 
 /** One dispatch run: see the head of this file. */
 export async function dispatchDemand(db: DispatchDb, config: DispatchConfig, post: ScrapePost = fetchScrapePost): Promise<DispatchCounts> {
-  const counts: DispatchCounts = { selected: 0, sent: 0, refused: 0, off_shape: 0, stopped: 'none', waiting_over_24h: 0, quota_rows_purged: 0 };
+  const counts: DispatchCounts = { selected: 0, sent: 0, refused: 0, off_shape: 0, stopped: 'none', waiting_before_yesterday: 0, quota_rows_purged: 0 };
   const client = await db.connect();
   try {
     const [lock] = (await client.query<{ got: boolean }>('SELECT pg_try_advisory_lock($1) AS got', [DISPATCH_LOCK_KEY])).rows;
@@ -149,7 +150,7 @@ export async function dispatchDemand(db: DispatchDb, config: DispatchConfig, pos
           counts.refused += 1;
         }
       }
-      counts.waiting_over_24h = (await client.query<{ n: number }>(WAITING)).rows[0]?.n ?? 0;
+      counts.waiting_before_yesterday =(await client.query<{ n: number }>(WAITING)).rows[0]?.n ?? 0;
       return counts;
     } finally {
       await client.query('SELECT pg_advisory_unlock($1)', [DISPATCH_LOCK_KEY]);
@@ -189,7 +190,9 @@ export async function runDispatch(options: { env: Env; db: DispatchDb; log: Disp
       return 0;
     } catch (err) {
       span.setStatus({ code: SpanStatusCode.ERROR });
-      log.error({ event: 'demand.dispatch.failed', error: (err as Error).name, code: (err as { code?: unknown }).code }, 'demand dispatch failed');
+      // `sqlstate`, not `code`: the service logger redacts a key named code. It carries the database's
+      // SQLSTATE, or Node's error code (ECONNREFUSED) when the connection itself failed.
+      log.error({ event: 'demand.dispatch.failed', error: (err as Error).name, sqlstate: (err as { code?: unknown }).code }, 'demand dispatch failed');
       return 1;
     } finally {
       span.end();

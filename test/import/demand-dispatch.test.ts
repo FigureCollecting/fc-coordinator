@@ -16,6 +16,7 @@ import {
   runDispatch,
   type DispatchConfig,
 } from '../../src/import/demand-dispatch.js';
+import { createStructuredLogger } from '../../src/platform/logger.js';
 import { startSyncDatabase, SYNC_DB, type SyncDatabase } from '../helpers/syncDatabase.js';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -102,14 +103,21 @@ beforeEach(async () => {
 
 const cfg = (over: Partial<DispatchConfig> = {}): DispatchConfig => ({ scrapeUrl: `${scraper.url}/ingest/scrape`, perRun: 50, timeoutMs: 2_000, ...over });
 
-/** `n` pending rows, the first the oldest; returns their ids in age order. */
+/** `n` pending rows asked for today, in id order (the pick's order inside one day); returns their ids. */
 async function seed(n: number, from = 100): Promise<string[]> {
   const ids = Array.from({ length: n }, (_, i) => String(from + i));
+  await db.admin.query('INSERT INTO mfc_demand (mfc_id) SELECT unnest($1::text[])', [ids]);
+  return ids;
+}
+
+/** `n` pending rows whose age runs AGAINST id order: id from+i was first asked for i days ago. Returns them oldest first. */
+async function seedAged(n: number, from = 100): Promise<string[]> {
+  const ids = Array.from({ length: n }, (_, i) => String(from + i));
   await db.admin.query(
-    "INSERT INTO mfc_demand (mfc_id, first_requested_at) SELECT id, now() - interval '1 second' * (1000 - ord) FROM unnest($1::text[]) WITH ORDINALITY AS t(id, ord)",
+    "INSERT INTO mfc_demand (mfc_id, first_requested_on, last_requested_on) SELECT id, (now() AT TIME ZONE 'UTC')::date - (ord::integer - 1), (now() AT TIME ZONE 'UTC')::date FROM unnest($1::text[]) WITH ORDINALITY AS t(id, ord)",
     [ids],
   );
-  return ids;
+  return [...ids].reverse();
 }
 
 async function stamped(): Promise<string[]> {
@@ -153,6 +161,7 @@ describe('dispatchConfig', () => {
       { SCRAPER_SERVICE_URL: 'http://s:3050?x=1' },
       { SCRAPER_SERVICE_URL: 'http://s:3050/#x' },
       { SCRAPER_SERVICE_URL: 'http://u:p@s:3050' },
+      { SCRAPER_SERVICE_URL: 'http://:secret@s:3050' },
       { SCRAPER_SERVICE_URL: 'http://s:3050', DEMAND_PER_RUN: '101' },
       { SCRAPER_SERVICE_URL: 'http://s:3050', DEMAND_PER_RUN: '-1' },
       { SCRAPER_SERVICE_URL: 'http://s:3050', DEMAND_PER_RUN: '1e2' },
@@ -164,8 +173,9 @@ describe('dispatchConfig', () => {
 });
 
 describe('dispatchDemand against a recording scraper', () => {
-  it('sends at most DEMAND_PER_RUN, oldest first, each on the template, and stamps each after its 2xx', async () => {
-    const ids = await seed(60);
+  it('sends at most DEMAND_PER_RUN, oldest first (not id order), each on the template, and stamps each after its 2xx', async () => {
+    const ids = await seedAged(60);
+    expect(ids[0]).toBe('159');
     const counts = await dispatchDemand(db.app, cfg());
     expect(scraper.posted()).toEqual(ids.slice(0, 50).map(url));
     expect(await stamped()).toEqual(ids.slice(0, 50).sort());
@@ -249,7 +259,7 @@ describe('dispatchDemand against a recording scraper', () => {
     }
   });
 
-  it('purges quota rows older than yesterday and counts rows waiting over a day', async () => {
+  it('purges quota rows older than yesterday and counts rows first asked for before yesterday', async () => {
     const user = '0b0b0b0b-0000-4000-8000-000000000001';
     await db.admin.query('INSERT INTO app_user (id) VALUES ($1) ON CONFLICT DO NOTHING', [user]);
     await db.admin.query(
@@ -257,9 +267,10 @@ describe('dispatchDemand against a recording scraper', () => {
       [user],
     );
     await seed(3);
-    await db.admin.query("UPDATE mfc_demand SET first_requested_at = now() - interval '25 hours' WHERE mfc_id = '100'");
+    await db.admin.query("UPDATE mfc_demand SET first_requested_on = (now() AT TIME ZONE 'UTC')::date - 2 WHERE mfc_id = '100'");
+    await db.admin.query("UPDATE mfc_demand SET first_requested_on = (now() AT TIME ZONE 'UTC')::date - 1 WHERE mfc_id = '101'");
     const counts = await dispatchDemand(db.app, cfg({ perRun: 0 }));
-    expect(counts).toMatchObject({ quota_rows_purged: 1, waiting_over_24h: 1 });
+    expect(counts).toMatchObject({ quota_rows_purged: 1, waiting_before_yesterday: 1 });
     const { rows } = await db.admin.query<{ released: number }>('SELECT released FROM import_demand_quota WHERE user_id = $1 ORDER BY day', [user]);
     expect(rows.map((r) => r.released)).toEqual([6, 7]);
   });
@@ -285,7 +296,7 @@ describe('runDispatch, the CLI body', () => {
         refused: 1,
         off_shape: 0,
         stopped: 'none',
-        waiting_over_24h: 0,
+        waiting_before_yesterday: 0,
         quota_rows_purged: 0,
       },
     ]);
@@ -313,6 +324,23 @@ describe('runDispatch, the CLI body', () => {
     const code = await runDispatch({ env: { SCRAPER_SERVICE_URL: scraper.url }, db: broken, log });
     expect(code).toBe(1);
     expect(logs).toEqual([{ level: 'error', event: 'demand.dispatch.failed', error: 'Error' }]);
+  });
+
+  it("a database failure logs its SQLSTATE through the service's real logger, unredacted", async () => {
+    const lines: string[] = [];
+    const real = createStructuredLogger({ sink: (line) => lines.push(line) });
+    await seed(1);
+    await db.admin.query('REVOKE SELECT ON mfc_demand FROM coordinator');
+    let code: number;
+    try {
+      code = await runDispatch({ env: { SCRAPER_SERVICE_URL: scraper.url }, db: db.app, log: real });
+    } finally {
+      await db.admin.query('GRANT SELECT ON mfc_demand TO coordinator');
+    }
+    expect(code).toBe(1);
+    const failed = lines.map((l) => JSON.parse(l) as Record<string, unknown>).filter((l) => l['event'] === 'demand.dispatch.failed');
+    expect(failed).toEqual([expect.objectContaining({ level: 'error', error: 'error', sqlstate: '42501' })]);
+    expect(scraper.received).toHaveLength(0);
   });
 });
 

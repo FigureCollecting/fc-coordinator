@@ -78,8 +78,26 @@ function ids(n: number, miss: boolean): string[] {
   return out;
 }
 
-async function demandRows(): Promise<{ mfc_id: string; dispatches: number; dispatched_at: Date | null; state: string; first_requested_at: Date; last_requested_at: Date }[]> {
-  return (await db.admin.query('SELECT * FROM mfc_demand ORDER BY mfc_id')).rows;
+async function demandRows(): Promise<{ mfc_id: string; dispatches: number; dispatched_at: Date | null; state: string; first_requested_on: string; last_requested_on: string }[]> {
+  return (
+    await db.admin.query(
+      "SELECT mfc_id, dispatches, dispatched_at, state, to_char(first_requested_on, 'YYYY-MM-DD') AS first_requested_on, to_char(last_requested_on, 'YYYY-MM-DD') AS last_requested_on FROM mfc_demand ORDER BY mfc_id",
+    )
+  ).rows;
+}
+/** The database's UTC date, YYYY-MM-DD. */
+async function utcToday(): Promise<string> {
+  return (await db.admin.query<{ d: string }>("SELECT to_char((now() AT TIME ZONE 'UTC')::date, 'YYYY-MM-DD') AS d")).rows[0]!.d;
+}
+function shuffle<T>(xs: readonly T[], seed: number): T[] {
+  const a = [...xs];
+  let s = seed;
+  for (let i = a.length - 1; i > 0; i -= 1) {
+    s = (s * 1103515245 + 12345) & 0x7fffffff;
+    const j = s % (i + 1);
+    [a[i], a[j]] = [a[j]!, a[i]!];
+  }
+  return a;
 }
 async function demandHas(list: readonly string[]): Promise<string[]> {
   return (await db.admin.query<{ mfc_id: string }>('SELECT mfc_id FROM mfc_demand WHERE mfc_id = ANY($1::text[]) ORDER BY mfc_id', [list])).rows.map((r) => r.mfc_id);
@@ -94,7 +112,9 @@ describe('the demand tables', () => {
     const { rows } = await db.admin.query<{ column_name: string; data_type: string }>(
       "SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'mfc_demand' ORDER BY ordinal_position",
     );
-    expect(rows.map((r) => r.column_name)).toEqual(['mfc_id', 'first_requested_at', 'last_requested_at', 'dispatched_at', 'dispatches', 'state']);
+    expect(rows.map((r) => r.column_name)).toEqual(['mfc_id', 'first_requested_on', 'last_requested_on', 'dispatched_at', 'dispatches', 'state']);
+    // The request clock is a UTC date, never an instant an import also stamps.
+    expect(rows.map((r) => r.data_type)).toEqual(['text', 'date', 'date', 'timestamp with time zone', 'integer', 'text']);
     expect(rows.some((r) => r.data_type === 'uuid')).toBe(false);
   });
 
@@ -171,15 +191,20 @@ describe('an import with misses', () => {
     expect(await quota(a.userId)).toEqual([{ day: expect.any(String), released: 41 }]);
   });
 
-  it('touches last_requested_at at most once a UTC day, and never first_requested_at or the dispatch state', async () => {
-    await db.admin.query("UPDATE mfc_demand SET last_requested_at = last_requested_at - interval '2 days' WHERE mfc_id = ANY($1::text[])", [misses]);
+  it('touches last_requested_on at most once a UTC day, and never first_requested_on, the dispatch state or the quota', async () => {
+    await db.admin.query('UPDATE mfc_demand SET last_requested_on = last_requested_on - 2 WHERE mfc_id = ANY($1::text[])', [misses]);
     const before = new Map((await demandRows()).map((d) => [d.mfc_id, d]));
+    const quotaBefore = await quota(a.userId);
     ok(await a.importMfcExport({ csvText: mfcCsv(rows), exportDate: EXPORT_DATE }));
+    const today = await utcToday();
     for (const d of (await demandRows()).filter((x) => misses.includes(x.mfc_id))) {
       const b = before.get(d.mfc_id)!;
-      expect(d.last_requested_at.getTime()).toBeGreaterThan(b.last_requested_at.getTime());
-      expect([d.first_requested_at, d.dispatches, d.dispatched_at, d.state]).toEqual([b.first_requested_at, b.dispatches, b.dispatched_at, b.state]);
+      expect(b.last_requested_on < today).toBe(true);
+      expect(d.last_requested_on).toBe(today);
+      expect([d.first_requested_on, d.dispatches, d.dispatched_at, d.state]).toEqual([b.first_requested_on, b.dispatches, b.dispatched_at, b.state]);
     }
+    // A touched id is not a new one: the quota is not charged for it.
+    expect(await quota(a.userId)).toEqual(quotaBefore);
   });
 
   it("a second member's overlapping miss is still one row, and spends none of their quota", async () => {
@@ -212,6 +237,47 @@ describe('an import with misses', () => {
     expect(res.unresolved.map((u) => u.reason)).toEqual(['no_product', 'no_product']);
     expect(await demandHas([long])).toEqual([]);
   });
+
+  it('holds no instant an import also stamps: no mfc_demand value joins to an import_run or feed_event created_at', async () => {
+    // Every import above, the later-day touch included, has written its run and feed rows by now.
+    const { rows: cols } = await db.admin.query<{ column_name: string }>(
+      "SELECT column_name FROM information_schema.columns WHERE table_name = 'mfc_demand' AND data_type LIKE 'timestamp%' ORDER BY ordinal_position",
+    );
+    const joined: [string, number][] = [];
+    for (const { column_name: c } of cols) {
+      const { rows: n } = await db.admin.query<{ n: string }>(
+        `SELECT count(*) AS n FROM mfc_demand d
+          WHERE EXISTS (SELECT 1 FROM import_run r WHERE r.created_at = d.${c}) OR EXISTS (SELECT 1 FROM feed_event f WHERE f.created_at = d.${c})`,
+      );
+      joined.push([c, Number(n[0]!.n)]);
+    }
+    expect(joined.filter(([, n]) => n > 0)).toEqual([]);
+  });
+});
+
+describe('two or four members importing at once over shared misses (the sorted insert)', () => {
+  for (const n of [2, 4]) {
+    it(`${n} members x 5 rounds, shuffled line order: every import succeeds, one row per id, quota equals inserts`, async () => {
+      const failures: string[] = [];
+      for (let round = 0; round < 5; round += 1) {
+        const shared = ids(250, true);
+        const members = await Promise.all(Array.from({ length: n }, () => SyncCaller.enrol(h)));
+        const own = members.map(() => ids(120, true));
+        const results = await Promise.all(
+          members.map((m, i) => m.importMfcExport({ csvText: mfcCsv(shuffle([...shared, ...own[i]!], round * 31 + i + 1).map((id) => row(id))), exportDate: EXPORT_DATE })),
+        );
+        for (const r of results) if (!r.ok) failures.push(`${r.code}: ${r.message}`);
+        const all = [...shared, ...own.flat()];
+        expect(await demandHas(all)).toHaveLength(all.length);
+        const { rows: q } = await db.admin.query<{ s: string }>(
+          "SELECT coalesce(sum(released), 0) AS s FROM import_demand_quota WHERE user_id = ANY($1::uuid[]) AND day = (now() AT TIME ZONE 'UTC')::date",
+          [members.map((m) => m.userId)],
+        );
+        expect(Number(q[0]!.s)).toBe(all.length);
+      }
+      expect(failures).toEqual([]);
+    }, 120_000);
+  }
 });
 
 describe('the daily quota', () => {
@@ -250,6 +316,34 @@ describe('the daily quota', () => {
     await transaction(db.app, (tx) => recordDemand(tx, m.userId, unresolved, new Map()));
     expect(await demandHas(misses)).toEqual(sorted(misses.slice(0, 500)));
     expect(await quota(m.userId)).toEqual([{ day: expect.any(String), released: DEMAND_DAILY_QUOTA }]);
+  });
+});
+
+describe('the UTC day, whatever the session time zone', () => {
+  it('dates the quota and the demand rows by the UTC day when the session date differs', async () => {
+    // A zone whose date differs from UTC's now: UTC-12 before noon UTC, UTC+14 from noon (POSIX signs are inverted).
+    const hour = (await db.admin.query<{ h: number }>("SELECT extract(hour FROM now() AT TIME ZONE 'UTC')::integer AS h")).rows[0]!.h;
+    const zone = hour < 12 ? 'Etc/GMT+12' : 'Etc/GMT-14';
+    const m = await SyncCaller.enrol(h);
+    const misses = ids(3, true);
+    const client = await db.app.connect();
+    try {
+      await client.query(`SET TIME ZONE '${zone}'`);
+      const { rows } = await client.query<{ local: string; utc: string }>(
+        "SELECT to_char(current_date, 'YYYY-MM-DD') AS local, to_char((now() AT TIME ZONE 'UTC')::date, 'YYYY-MM-DD') AS utc",
+      );
+      const { local, utc } = rows[0]!;
+      expect(local).not.toBe(utc);
+      await client.query('BEGIN');
+      await recordDemand(client, m.userId, misses.map((id) => ({ row: { id }, reason: 'no_product' })), new Map());
+      await client.query('COMMIT');
+      expect(await quota(m.userId)).toEqual([{ day: utc, released: 3 }]);
+      const mine = (await demandRows()).filter((d) => misses.includes(d.mfc_id));
+      expect(mine.map((d) => [d.first_requested_on, d.last_requested_on])).toEqual(misses.map(() => [utc, utc]));
+    } finally {
+      await client.query('RESET TIME ZONE');
+      client.release();
+    }
   });
 });
 

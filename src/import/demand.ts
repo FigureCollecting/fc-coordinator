@@ -8,8 +8,10 @@
 // earlier import settled and the spine no longer resolves is a merge or an outage, not a new item),
 // and whose id has the dispatchable shape (1 to 16 digits). In export line order.
 //
-// ANONYMOUS: mfc_demand holds the id and its clock only. Two members asking for one id make one row;
-// a repeat never re-arms a row (it touches last_requested_at at most once a UTC day, nothing else).
+// NO MEMBER: mfc_demand holds the id and the UTC DATES it was asked for, never an instant the import
+// also stamps (that would join it to import_run; 0011 states what a day still allows). Two members
+// asking for one id make one row; a repeat never re-arms a row (it moves last_requested_on to today at
+// most once a UTC day, nothing else).
 //
 // BOUNDED: a member adds at most DEMAND_DAILY_QUOTA NEW ids a UTC day (import_demand_quota counts
 // them); ids already in mfc_demand cost nothing. The rest of an export is not stored.
@@ -49,8 +51,8 @@ export async function recordDemand(tx: SqlClient, userId: string, unresolved: re
   // xmax = 0 marks a row this statement inserted; a row another import inserted first is touched, not counted.
   const { rows } = await tx.query<{ inserted: boolean }>(
     `INSERT INTO mfc_demand (mfc_id) SELECT id FROM unnest($1::text[]) AS id ORDER BY id
-     ON CONFLICT (mfc_id) DO UPDATE SET last_requested_at = EXCLUDED.last_requested_at
-       WHERE mfc_demand.last_requested_at < date_trunc('day', now(), 'UTC')
+     ON CONFLICT (mfc_id) DO UPDATE SET last_requested_on = EXCLUDED.last_requested_on
+       WHERE mfc_demand.last_requested_on < EXCLUDED.last_requested_on
      RETURNING (xmax = 0) AS inserted`,
     [[...known, ...fresh]],
   );
