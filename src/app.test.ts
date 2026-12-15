@@ -200,7 +200,7 @@ describe('request timeout (LGMOB2-REQTIMEOUT)', () => {
     expect(REQUEST_TIMEOUT_MS).toBe(120_000);
     app = buildApp({ db: reachableDb, logLevel: 'silent' });
     expect(app.server.requestTimeout).toBe(REQUEST_TIMEOUT_MS);
-    // Node cuts a stalled body only while headersTimeout <= requestTimeout (see app.ts).
+    // Node cuts a stalled body at the larger of headersTimeout and requestTimeout (see app.ts).
     expect(app.server.headersTimeout).toBe(60_000);
   });
 

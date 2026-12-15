@@ -134,8 +134,8 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
     requestTimeout,
     // ALSO handed to Node's server, not only to Fastify, which sets it on the server after creating it.
     // Node then derives headersTimeout from it (min 60 s, requestTimeout). This matters only for values
-    // under 60 s (the tests use 300 ms): measured on Node 24.22.3 (the image) and 26.8.1, a stalled body
-    // is not cut while headersTimeout is above requestTimeout. At 120 s Fastify's setting alone cuts it.
+    // under 60 s (the tests use 300 ms): measured on Node 26.8.1, Node cuts a stalled body at the LARGER of
+    // headersTimeout and requestTimeout. At 120 s Fastify's setting alone cuts it.
     http: {
       requestTimeout,
       ...(options.connectionsCheckingIntervalMs !== undefined ? { connectionsCheckingInterval: options.connectionsCheckingIntervalMs } : {}),
