@@ -24,6 +24,7 @@
 // DPoP edge; omitting it yields the health-only app the slice-1a tests build,
 // so an auth misconfiguration cannot take /healthz down with it.
 // ============================================================================
+import type { Socket } from 'node:net';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { validateRoutePrefix } from './auth/config.js';
 import { registerAuth, type AuthPluginOptions } from './auth/plugin.js';
@@ -132,15 +133,16 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
     }),
     requestTimeout,
     // ALSO handed to Node's server, not only to Fastify, which sets it on the server after creating it.
-    // Node then derives headersTimeout from it (min 60 s, requestTimeout) and checks headersTimeout <=
-    // requestTimeout. Measured on Node 24.22.3 (the image) and 26.8.1: with headersTimeout above
-    // requestTimeout, a stalled body is never cut by requestTimeout.
+    // Node then derives headersTimeout from it (min 60 s, requestTimeout). This matters only for values
+    // under 60 s (the tests use 300 ms): measured on Node 24.22.3 (the image) and 26.8.1, a stalled body
+    // is not cut while headersTimeout is above requestTimeout. At 120 s Fastify's setting alone cuts it.
     http: {
       requestTimeout,
       ...(options.connectionsCheckingIntervalMs !== undefined ? { connectionsCheckingInterval: options.connectionsCheckingIntervalMs } : {}),
     },
   });
 
+  logRequestTimeouts(app);
   registerHttpTracing(app, { ignorePaths: ['/healthz'] });
   if (options.auth !== undefined) registerAuth(app, { ...options.auth, routePrefix });
 
@@ -169,4 +171,31 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
   if (options.compare) registerConnect(app, { ...options.compare, routePrefix });
 
   return app;
+}
+
+/**
+ * A REQUEST CUT BY REQUEST_TIMEOUT_MS IS LOGGED AS WHAT IT IS. Fastify's client error handler answers it
+ * 408 but logs it only at trace, and the request itself is then logged as "aborted" with statusCode 400,
+ * which reads as a client that went away. This adds one warn line, event http.request_timeout with 408,
+ * carrying the req_id of the request whose body stopped arriving. A header block that stalls has no
+ * request yet, so its line has no req_id. Fastify's handler still writes the answer; this only listens.
+ */
+function logRequestTimeouts(app: FastifyInstance): void {
+  // The request a socket is receiving, from its onRequest until its response is done (keep-alive reuses sockets).
+  const receiving = new WeakMap<Socket, string>();
+  app.addHook('onRequest', async (request) => {
+    receiving.set(request.raw.socket, request.id);
+  });
+  app.addHook('onResponse', async (request) => {
+    receiving.delete(request.raw.socket);
+  });
+  app.server.on('clientError', (err: NodeJS.ErrnoException, socket: Socket) => {
+    if (err.code !== 'ERR_HTTP_REQUEST_TIMEOUT') return;
+    const reqId = receiving.get(socket);
+    app.log.warn(
+      // The shape's code is the HTTP status (a code name of Node's would print as the placeholder).
+      { event: 'http.request_timeout', code: 408, error: err.code, ...(reqId !== undefined ? { reqId } : {}) },
+      'request timed out before it arrived in full',
+    );
+  });
 }
