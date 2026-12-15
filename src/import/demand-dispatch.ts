@@ -20,11 +20,11 @@ import { SpanStatusCode, trace } from '@opentelemetry/api';
 
 /**
  * Ids per run when DEMAND_PER_RUN is unset. The mfc host clock sends one request every 7 to 9 s (about
- * 450 an hour) for every caller together, so demand adds queue depth, never rate: 50 an hour is about
- * 11 % of the clock, taken first from the COLD list drain, which WARM goes ahead of. 25 keeps more of
- * that drain. Raise it only after reading the real mfc sends per hour.
+ * 450 an hour) for every caller together, so demand adds queue depth, never rate. WARM goes ahead of the
+ * COLD list drain, so each id sent displaces one of its sends: 25 an hour (600 a day) keeps most of that
+ * drain. Raise it only after reading the real mfc sends per hour.
  */
-export const DEFAULT_DEMAND_PER_RUN = 50;
+export const DEFAULT_DEMAND_PER_RUN = 25;
 /** The most DEMAND_PER_RUN may name: a typo cannot take the whole host budget. */
 export const MAX_DEMAND_PER_RUN = 100;
 /** How long one POST may take before the run stops. */
@@ -53,7 +53,7 @@ export class DispatchConfigError extends Error {
 
 type Env = Record<string, string | undefined>;
 
-/** SCRAPER_SERVICE_URL (required: http(s), no credentials, query or fragment) and DEMAND_PER_RUN (0 to 100, default 50). */
+/** SCRAPER_SERVICE_URL (required: http(s), no credentials, query or fragment) and DEMAND_PER_RUN (0 to 100, default 25). */
 export function dispatchConfig(env: Env): DispatchConfig {
   let base: URL;
   try {

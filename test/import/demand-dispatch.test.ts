@@ -132,16 +132,16 @@ describe('the dispatch URL', () => {
 });
 
 describe('dispatchConfig', () => {
-  it('reads SCRAPER_SERVICE_URL and DEMAND_PER_RUN, the default 50 (premise P6: the mfc host clock)', () => {
-    expect(DEFAULT_DEMAND_PER_RUN).toBe(50);
+  it('reads SCRAPER_SERVICE_URL and DEMAND_PER_RUN, the default 25 (premise P6: the mfc host clock)', () => {
+    expect(DEFAULT_DEMAND_PER_RUN).toBe(25);
     expect(dispatchConfig({ SCRAPER_SERVICE_URL: 'http://scraper.test:3050' })).toEqual({
       scrapeUrl: 'http://scraper.test:3050/ingest/scrape',
-      perRun: 50,
+      perRun: 25,
       timeoutMs: 10_000,
     });
     expect(dispatchConfig({ SCRAPER_SERVICE_URL: 'http://s:3050/', DEMAND_PER_RUN: ' 0 ' }).perRun).toBe(0);
     expect(dispatchConfig({ SCRAPER_SERVICE_URL: 'http://s:3050', DEMAND_PER_RUN: '100' }).perRun).toBe(100);
-    expect(dispatchConfig({ SCRAPER_SERVICE_URL: 'http://s:3050', DEMAND_PER_RUN: '' }).perRun).toBe(50);
+    expect(dispatchConfig({ SCRAPER_SERVICE_URL: 'http://s:3050', DEMAND_PER_RUN: '' }).perRun).toBe(25);
   });
 
   it('refuses a missing or odd scraper URL and a DEMAND_PER_RUN that is not 0 to 100', () => {

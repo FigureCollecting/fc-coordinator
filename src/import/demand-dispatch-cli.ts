@@ -2,7 +2,7 @@
 // code out, nothing else. Every decision is in ./demand-dispatch.ts, which is covered; this file is
 // run for real by test/import/demand-dispatch.test.ts as a child process.
 //
-// env: SCRAPER_SERVICE_URL (required), DEMAND_PER_RUN (0 to 100, default 50), DATABASE_URL or PG* and PGSSLMODE
+// env: SCRAPER_SERVICE_URL (required), DEMAND_PER_RUN (0 to 100, default 25), DATABASE_URL or PG* and PGSSLMODE
 // as the API's (src/db/pool.ts), LOG_LEVEL, SERVICE_VERSION, OTEL_EXPORTER_OTLP_(TRACES_)ENDPOINT.
 import { createCoordinatorPool } from '../db/pool.js';
 import { createStructuredLogger } from '../platform/logger.js';
