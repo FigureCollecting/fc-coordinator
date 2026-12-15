@@ -75,7 +75,25 @@ export interface BuildAppOptions {
    * this factory stays a library with no hidden environment read.
    */
   routePrefix?: string;
+  /** How long a request may take to arrive in full. Default REQUEST_TIMEOUT_MS. */
+  requestTimeoutMs?: number;
+  /**
+   * How often Node checks open requests against that timeout (Node's default: 30 s). Tests only:
+   * the process leaves it at Node's default, so a stalled request is cut 120 to 150 s after it began.
+   */
+  connectionsCheckingIntervalMs?: number;
 }
+
+/**
+ * THE SERVER-WIDE REQUEST TIMEOUT: the most a request (headers and body) may take to ARRIVE. Fastify's
+ * default is none, so a client that stops sending mid-body held its socket for ever. Node answers 408
+ * and closes it. It bounds arrival only, not the handler's work.
+ *
+ * 120 s is the app's longest call: fc-mobile gives an MFC import (the largest body, a CSV) 120 s in
+ * all (IMPORT_TIMEOUT_MS) and every other call 30 s or less, so a body still arriving after 120 s
+ * belongs to a client that has already given up.
+ */
+export const REQUEST_TIMEOUT_MS = 120_000;
 
 /**
  * THE PUBLIC HEALTH BODY, and it is deliberately this small.
@@ -101,6 +119,7 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
   // otherwise mount `apicoordinator.v1…` and answer 401 to everything with no
   // clue why.
   const routePrefix = validateRoutePrefix(options.routePrefix ?? '');
+  const requestTimeout = options.requestTimeoutMs ?? REQUEST_TIMEOUT_MS;
 
   const app = Fastify({
     loggerInstance: createStructuredLogger({
@@ -111,6 +130,15 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
       ...(options.logLevel !== undefined ? { level: options.logLevel } : {}),
       ...(options.logSink !== undefined ? { sink: options.logSink } : {}),
     }),
+    requestTimeout,
+    // ALSO handed to Node's server, not only to Fastify, which sets it on the server after creating it.
+    // Node then derives headersTimeout from it (min 60 s, requestTimeout) and checks headersTimeout <=
+    // requestTimeout. Measured on Node 24.22.3 (the image) and 26.8.1: with headersTimeout above
+    // requestTimeout, a stalled body is never cut by requestTimeout.
+    http: {
+      requestTimeout,
+      ...(options.connectionsCheckingIntervalMs !== undefined ? { connectionsCheckingInterval: options.connectionsCheckingIntervalMs } : {}),
+    },
   });
 
   registerHttpTracing(app, { ignorePaths: ['/healthz'] });

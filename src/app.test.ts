@@ -1,6 +1,8 @@
+import type { AddressInfo } from 'node:net';
+import { connect } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { FastifyInstance } from 'fastify';
-import { buildApp } from './app.js';
+import { REQUEST_TIMEOUT_MS, buildApp } from './app.js';
 
 const PASSWORD = 'hunter2';
 /** A commit, as CI stamps it into the image (SERVICE_VERSION). */
@@ -157,5 +159,60 @@ describe('app boundaries', () => {
         else process.env[name] = value;
       }
     }
+  });
+});
+
+describe('request timeout (LGMOB2-REQTIMEOUT)', () => {
+  /** Opens a real socket, writes `head` and then `rest` after `gapMs` (never, when undefined); resolves with what the server sent before closing. */
+  function rawExchange(port: number, head: string, rest: string | undefined, gapMs = 0): Promise<string> {
+    return new Promise((resolve, reject) => {
+      const socket = connect(port, '127.0.0.1');
+      let answer = '';
+      socket.setEncoding('utf8');
+      socket.on('data', (chunk: string) => {
+        answer += chunk;
+        // A complete answer to a request that did arrive: nothing more is coming on this keep-alive socket.
+        if (/\r\n\r\n[\s\S]*"ok":true/.test(answer)) socket.end();
+      });
+      socket.on('error', reject);
+      socket.on('close', () => resolve(answer));
+      // A server with no timeout would hold the socket for ever: give up here, with whatever came.
+      socket.setTimeout(5_000, () => socket.destroy());
+      socket.write(head);
+      if (rest !== undefined) setTimeout(() => socket.write(rest), gapMs);
+    });
+  }
+
+  const HEAD = 'POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n';
+
+  async function listening(options: { requestTimeoutMs?: number; connectionsCheckingIntervalMs?: number }): Promise<number> {
+    app = buildApp({ db: reachableDb, logLevel: 'silent', ...options });
+    app.post('/echo', async (request) => ({ ok: true, got: request.body }));
+    await app.listen({ port: 0, host: '127.0.0.1' });
+    return (app.server.address() as AddressInfo).port;
+  }
+
+  it('defaults to 120 s, the app\'s longest call (an MFC import the client gives up on at 120 s)', () => {
+    expect(REQUEST_TIMEOUT_MS).toBe(120_000);
+    app = buildApp({ db: reachableDb, logLevel: 'silent' });
+    expect(app.server.requestTimeout).toBe(REQUEST_TIMEOUT_MS);
+    // Node cuts a stalled body only while headersTimeout <= requestTimeout (see app.ts).
+    expect(app.server.headersTimeout).toBe(60_000);
+  });
+
+  it('answers 408 and closes a socket whose body stops arriving, once the timeout has passed', async () => {
+    const port = await listening({ requestTimeoutMs: 300, connectionsCheckingIntervalMs: 50 });
+    const started = Date.now();
+    const answer = await rawExchange(port, `${HEAD}{"a":`, undefined);
+    expect(answer).toMatch(/^HTTP\/1\.1 408 /);
+    expect(Date.now() - started).toBeGreaterThanOrEqual(250);
+    expect(Date.now() - started).toBeLessThan(5_000);
+  });
+
+  it('serves a body that arrives in full, slowly but inside the timeout', async () => {
+    const port = await listening({ requestTimeoutMs: 2_000, connectionsCheckingIntervalMs: 50 });
+    const answer = await rawExchange(port, `${HEAD}{"a":`, '"bcd"}', 300);
+    expect(answer).toMatch(/^HTTP\/1\.1 200 /);
+    expect(answer).toContain('{"ok":true,"got":{"a":"bcd"}}');
   });
 });

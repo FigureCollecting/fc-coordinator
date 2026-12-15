@@ -281,14 +281,25 @@ describe('runDispatch, the CLI body', () => {
     logs.length = 0;
   });
 
-  it('logs one line of counts and never an id, and exits 0', async () => {
+  it('logs one line of counts at info when every id was accepted, and exits 0', async () => {
+    await seed(2);
+    scraper.script = [202, 202];
+    const code = await runDispatch({ env: { SCRAPER_SERVICE_URL: scraper.url }, db: db.app, log });
+    expect(code).toBe(0);
+    expect(logs).toHaveLength(1);
+    expect(logs[0]).toMatchObject({ level: 'info', event: 'demand.dispatch', sent: 2, refused: 0, stopped: 'none' });
+  });
+
+  // DEMAND-WARN-REFUSED (U1 CHAL1 N4): a wrong SCRAPER_SERVICE_URL path or a mesh 403 refuses every POST
+  // while the run goes on; at info, 25 refused POSTs an hour went unseen.
+  it('warns with one line of counts, never an id, when the scraper refused any id, and exits 0', async () => {
     const ids = await seed(3, 4_242_000);
     scraper.script = [202, 422, 202];
     const code = await runDispatch({ env: { SCRAPER_SERVICE_URL: scraper.url, DEMAND_PER_RUN: '50' }, db: db.app, log });
     expect(code).toBe(0);
     expect(logs).toEqual([
       {
-        level: 'info',
+        level: 'warn',
         event: 'demand.dispatch',
         per_run: 50,
         selected: 3,
@@ -310,6 +321,15 @@ describe('runDispatch, the CLI body', () => {
     expect(code).toBe(0);
     expect(logs).toHaveLength(1);
     expect(logs[0]).toMatchObject({ level: 'warn', event: 'demand.dispatch', sent: 0, stopped: 'scraper_refused_run' });
+  });
+
+  it('a run that refused ids and was then stopped is one warn line with both counts', async () => {
+    await seed(3);
+    scraper.script = [404, 503];
+    const code = await runDispatch({ env: { SCRAPER_SERVICE_URL: scraper.url }, db: db.app, log });
+    expect(code).toBe(0);
+    expect(logs).toHaveLength(1);
+    expect(logs[0]).toMatchObject({ level: 'warn', event: 'demand.dispatch', sent: 0, refused: 1, stopped: 'scraper_refused_run' });
   });
 
   it('a bad setting exits 2 before any database or scraper call, and names the setting only', async () => {
