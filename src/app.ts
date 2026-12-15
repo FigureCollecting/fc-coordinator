@@ -24,6 +24,7 @@
 // DPoP edge; omitting it yields the health-only app the slice-1a tests build,
 // so an auth misconfiguration cannot take /healthz down with it.
 // ============================================================================
+import type { Socket } from 'node:net';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { validateRoutePrefix } from './auth/config.js';
 import { registerAuth, type AuthPluginOptions } from './auth/plugin.js';
@@ -75,7 +76,25 @@ export interface BuildAppOptions {
    * this factory stays a library with no hidden environment read.
    */
   routePrefix?: string;
+  /** How long a request may take to arrive in full. Default REQUEST_TIMEOUT_MS. */
+  requestTimeoutMs?: number;
+  /**
+   * How often Node checks open requests against that timeout (Node's default: 30 s). Tests only:
+   * the process leaves it at Node's default, so a stalled request is cut 120 to 150 s after it began.
+   */
+  connectionsCheckingIntervalMs?: number;
 }
+
+/**
+ * THE SERVER-WIDE REQUEST TIMEOUT: the most a request (headers and body) may take to ARRIVE. Fastify's
+ * default is none, so a client that stops sending mid-body held its socket for ever. Node answers 408
+ * and closes it. It bounds arrival only, not the handler's work.
+ *
+ * 120 s is the app's longest call: fc-mobile gives an MFC import (the largest body, a CSV) 120 s in
+ * all (IMPORT_TIMEOUT_MS) and every other call 30 s or less, so a body still arriving after 120 s
+ * belongs to a client that has already given up.
+ */
+export const REQUEST_TIMEOUT_MS = 120_000;
 
 /**
  * THE PUBLIC HEALTH BODY, and it is deliberately this small.
@@ -101,6 +120,7 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
   // otherwise mount `apicoordinator.v1…` and answer 401 to everything with no
   // clue why.
   const routePrefix = validateRoutePrefix(options.routePrefix ?? '');
+  const requestTimeout = options.requestTimeoutMs ?? REQUEST_TIMEOUT_MS;
 
   const app = Fastify({
     loggerInstance: createStructuredLogger({
@@ -111,8 +131,18 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
       ...(options.logLevel !== undefined ? { level: options.logLevel } : {}),
       ...(options.logSink !== undefined ? { sink: options.logSink } : {}),
     }),
+    requestTimeout,
+    // ALSO handed to Node's server, not only to Fastify, which sets it on the server after creating it.
+    // Node then derives headersTimeout from it (min 60 s, requestTimeout). This matters only for values
+    // under 60 s (the tests use 300 ms): measured on Node 26.8.1, Node cuts a stalled body at the LARGER of
+    // headersTimeout and requestTimeout. At 120 s Fastify's setting alone cuts it.
+    http: {
+      requestTimeout,
+      ...(options.connectionsCheckingIntervalMs !== undefined ? { connectionsCheckingInterval: options.connectionsCheckingIntervalMs } : {}),
+    },
   });
 
+  logRequestTimeouts(app);
   registerHttpTracing(app, { ignorePaths: ['/healthz'] });
   if (options.auth !== undefined) registerAuth(app, { ...options.auth, routePrefix });
 
@@ -141,4 +171,31 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
   if (options.compare) registerConnect(app, { ...options.compare, routePrefix });
 
   return app;
+}
+
+/**
+ * A REQUEST CUT BY REQUEST_TIMEOUT_MS IS LOGGED AS WHAT IT IS. Fastify's client error handler answers it
+ * 408 but logs it only at trace, and the request itself is then logged as "aborted" with statusCode 400,
+ * which reads as a client that went away. This adds one warn line, event http.request_timeout with 408,
+ * carrying the req_id of the request whose body stopped arriving. A header block that stalls has no
+ * request yet, so its line has no req_id. Fastify's handler still writes the answer; this only listens.
+ */
+function logRequestTimeouts(app: FastifyInstance): void {
+  // The request a socket is receiving, from its onRequest until its response is done (keep-alive reuses sockets).
+  const receiving = new WeakMap<Socket, string>();
+  app.addHook('onRequest', async (request) => {
+    receiving.set(request.raw.socket, request.id);
+  });
+  app.addHook('onResponse', async (request) => {
+    receiving.delete(request.raw.socket);
+  });
+  app.server.on('clientError', (err: NodeJS.ErrnoException, socket: Socket) => {
+    if (err.code !== 'ERR_HTTP_REQUEST_TIMEOUT') return;
+    const reqId = receiving.get(socket);
+    app.log.warn(
+      // The shape's code is the HTTP status (a code name of Node's would print as the placeholder).
+      { event: 'http.request_timeout', code: 408, error: err.code, ...(reqId !== undefined ? { reqId } : {}) },
+      'request timed out before it arrived in full',
+    );
+  });
 }

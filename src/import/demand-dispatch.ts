@@ -16,7 +16,8 @@
 //   - A 4xx (422 when no ruleset matches) or a redirect is counted and left unstamped; the run goes on.
 //   - A 429, any 5xx (503 is an ingest the scraper has not configured), a connection failure or a
 //     timeout STOPS the run, unstamped: it never hammers a scraper that is refusing work.
-//   - Logs ONE line of counts. Never an id, a URL or a member.
+//   - Logs ONE line of counts, at warn when the run stopped early or the scraper refused any id. Never
+//     an id, a URL or a member.
 import { SpanStatusCode, trace } from '@opentelemetry/api';
 
 /**
@@ -185,7 +186,9 @@ export async function runDispatch(options: { env: Env; db: DispatchDb; log: Disp
       const counts = await dispatchDemand(options.db, config, options.post);
       span.setAttributes({ 'demand.selected': counts.selected, 'demand.sent': counts.sent, 'demand.stopped': counts.stopped });
       const line = { event: 'demand.dispatch', per_run: config.perRun, ...counts };
+      // A refused id is a warning too: a wrong scraper path or a mesh 403 refuses every POST and the run goes on.
       if (counts.stopped === 'scraper_refused_run' || counts.stopped === 'unreachable') log.warn(line, 'demand dispatch stopped early');
+      else if (counts.refused > 0) log.warn(line, 'demand dispatch run: the scraper refused some ids');
       else log.info(line, 'demand dispatch run');
       return 0;
     } catch (err) {
