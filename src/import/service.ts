@@ -45,6 +45,7 @@ import {
   transaction,
   type SyncPool,
 } from '../sync/store.js';
+import { recordDemand } from './demand.js';
 import { importOccId } from './occ.js';
 import { CHANGE_ITEM_PREFIX, FIGURE_ITEM_PREFIX, planImport, type Row } from './plan.js';
 import { frameBefores } from './replay.js';
@@ -188,6 +189,7 @@ export function createImportRoutes(deps: ImportRoutesDeps): (router: ConnectRout
         kept: { add: new Map(), gone: plan.keptGone },
       });
       await saveExportRows(tx, userId, plan.exportRows);
+      await recordDemand(tx, userId, unresolved, state.rowBases);
 
       const item = (prefix: string, answers: ImportAnswer[]) => (entry: { head: string; rev: string; payload: string }) =>
         create(ImportReviewItemSchema, { facetKey: `${prefix}${entry.head}`, headId: entry.head, rev: entry.rev, answers, payload: entry.payload });

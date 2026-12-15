@@ -56,6 +56,8 @@ let spine: FakeSpineRead;
 let h: SyncApp;
 const captured: Captured[] = [];
 let scope = 'setup';
+/** The ids the fake spine leaves unresolved. */
+const unknown = new Set<string>();
 
 const nextId = (() => {
   let n = 7_000_000;
@@ -107,7 +109,10 @@ async function scenario(label: string, rows: number, between?: (userId: string) 
   const d = await SyncCaller.sibling(h, a);
   const ids = Array.from({ length: rows }, () => nextId());
   const [x1, x2, x3] = ids as [string, string, string];
-  const first = ids.map((id) => row(id, id === x3 ? { score: '7/10' } : {}));
+  // Five rows the spine does not know: the import records them as demand (src/import/demand.ts).
+  const misses = Array.from({ length: 5 }, () => nextId());
+  for (const id of misses) unknown.add(id);
+  const first = [...ids, ...misses].map((id) => row(id, id === x3 ? { score: '7/10' } : {}));
   ok(await a.importMfcExport({ csvText: mfcCsv(first), exportDate: '2026-09-09' }));
   const aSaw1 = await drain(a);
   const bSaw = await drain(b);
@@ -155,8 +160,10 @@ beforeAll(async () => {
     keys: new Map(),
     respondProducts: ({ request }) => {
       const ids = request.refs.map((r) => (r.ref.case === 'sourceItem' ? r.ref.value.nativeId : ''));
+      const known = ids.filter((id) => !unknown.has(id));
+      const unresolved = ids.filter((id) => unknown.has(id)).map((nativeId) => ({ sourceItem: { site: 'mfc', nativeId } }));
       return create(GetProductsResponseSchema, {
-        productsJson: JSON.stringify({ products: ids.map((id) => ({ productId: headFor(id), requestedAs: [{ sourceItem: { site: 'mfc', nativeId: id } }] })), unresolved: [], coverage: {} }),
+        productsJson: JSON.stringify({ products: known.map((id) => ({ productId: headFor(id), requestedAs: [{ sourceItem: { site: 'mfc', nativeId: id } }] })), unresolved, coverage: {} }),
         nextPageToken: '',
       });
     },

@@ -33,7 +33,7 @@ describe('migrations — numbered-SQL doctrine', () => {
     // refuses a back-dated prefix (exit 6), so this file can never be added
     // later to a database that has already applied 0001 — it is 0000 or it is a
     // hand-run psql nobody can prove.
-    expect(files).toEqual(['0000_grants.sql', '0001_identity.sql', '0002_collection.sql', '0003_sync.sql', '0004_sync_transactions.sql', '0005_import.sql', '0006_import_reimport.sql', '0007_display_restriction.sql', '0008_mask_store_revocation.sql', '0009_late_edit_indexes.sql', '0010_account_pref_retention.sql']);
+    expect(files).toEqual(['0000_grants.sql', '0001_identity.sql', '0002_collection.sql', '0003_sync.sql', '0004_sync_transactions.sql', '0005_import.sql', '0006_import_reimport.sql', '0007_display_restriction.sql', '0008_mask_store_revocation.sql', '0009_late_edit_indexes.sql', '0010_account_pref_retention.sql', '0011_mfc_demand.sql']);
   });
 
   it('contains no transaction control — the runner owns the boundaries (psql -1)', () => {
@@ -122,7 +122,7 @@ describe('migrations — applied by scripts/migrate.sh against a real Postgres',
   it('applies all eleven migrations in one run and records them in the ledger', async () => {
     const run = await migrate();
     expect(run.exitCode).toBe(0);
-    expect(run.output).toContain('applied=11 skipped=0');
+    expect(run.output).toContain('applied=12 skipped=0');
 
     const ledger = await asMigratorDb('SELECT filename FROM schema_migrations ORDER BY filename');
     expect(ledger.stdout.trim().split('\n')).toEqual([
@@ -137,13 +137,14 @@ describe('migrations — applied by scripts/migrate.sh against a real Postgres',
       '0008_mask_store_revocation.sql',
       '0009_late_edit_indexes.sql',
       '0010_account_pref_retention.sql',
+      '0011_mfc_demand.sql',
     ]);
   });
 
   it('is a no-op on re-run', async () => {
     const run = await migrate();
     expect(run.exitCode).toBe(0);
-    expect(run.output).toContain('applied=0 skipped=11');
+    expect(run.output).toContain('applied=0 skipped=12');
   });
 
   describe('0009_late_edit_indexes', () => {
@@ -806,7 +807,7 @@ describe('migrations — applied by scripts/migrate.sh against a real Postgres',
   it('still exits 0 on a correctly named directory', async () => {
     const run = await migrate();
     expect(run.exitCode).toBe(0);
-    expect(run.output).toContain('applied=0 skipped=11');
+    expect(run.output).toContain('applied=0 skipped=12');
   });
 
   it('refuses the whole run when an applied migration has been edited on disk', async () => {

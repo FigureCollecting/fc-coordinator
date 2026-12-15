@@ -38,6 +38,10 @@ export default defineConfig({
         'scripts/phase2-client/cli.ts',
         // The GK2 import's entrypoint, on the same terms: argv in, exit code out; the decisions are in main.ts.
         'scripts/gk2-import/cli.ts',
+        // The demand dispatch CronJob's entrypoint, on the same terms: env in, exit code out; the
+        // decisions are in src/import/demand-dispatch.ts, and test/import/demand-dispatch.test.ts runs it
+        // for real as a child process.
+        'src/import/demand-dispatch-cli.ts',
       ],
       thresholds: {
         // PER FILE, not a repo-wide average. The estate standard is 85% on

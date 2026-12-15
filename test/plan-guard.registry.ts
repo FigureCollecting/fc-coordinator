@@ -71,6 +71,13 @@ export const REGISTRY: GuardEntry[] = [
   // X-2: counts every held edit ever (a product question on the desk, not a DB fix).
   read('importStore.pendingReview', /^SELECT \(SELECT count\(\*\) FROM import_figure_item WHERE user_id = \$1\) \+ \(SELECT count\(\*\) FROM held_edit WHERE user_id = \$1\) AS n$/),
 
+  // ── import demand (src/import/demand.ts): primary-key probes and one sorted upsert ─────────
+  write('demand.purgeQuota', /^DELETE FROM import_demand_quota WHERE user_id = \$1 AND day < \(now\(\) AT TIME ZONE 'UTC'\)::date - 1$/),
+  read('demand.quotaUsed', /^SELECT released FROM import_demand_quota WHERE user_id = \$1 AND day = \(now\(\) AT TIME ZONE 'UTC'\)::date$/),
+  read('demand.known', /^SELECT mfc_id FROM mfc_demand WHERE mfc_id = ANY\(\$1::text\[\]\)$/),
+  write('demand.record', /^INSERT INTO mfc_demand \(mfc_id\) SELECT id FROM unnest\(\$1::text\[\]\) AS id ORDER BY id ON CONFLICT/),
+  write('demand.quota', /^INSERT INTO import_demand_quota \(user_id, day, released\) VALUES/),
+
   // ── late edits (src/import/holds.ts) ────────────────────────────────────────────────────────
   read('holds.lastMarker', /^SELECT max\(marker_seq\) AS seq FROM import_run WHERE user_id = \$1$/),
   read('holds.placeOnFigures', /^SELECT facet_key, payload FROM facet_state WHERE user_id = \$1 AND facet_key = ANY\(\$2::text\[\]\) AND op = 'upsert'$/),
