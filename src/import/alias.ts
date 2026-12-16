@@ -7,7 +7,10 @@
 // against it).
 //
 // THE GROUP of R: R and every ph(N) of a row or row base of this import whose N the spine resolves
-// to R now. It is decided under ONE head, S: R when R is itself a head of the import's rows or row
+// to R now and that the row names or the member holds anything under (ph(N) is computed from N, so
+// no lookup finds it). An answer to an import item takes the group again when it is given, the
+// spine asked fresh (./answers.ts): the app groups the heads as soon as the spine learns N, so the
+// server must see the group the app sees when it decides. It is decided under ONE head, S: R when R is itself a head of the import's rows or row
 // bases (N merged or redirected into another row's figure, both rows then decide as one figure),
 // else the bytewise least ph(N). Every other head of the group aliases S.
 //
@@ -20,7 +23,8 @@ import { compareVersion } from '@figurecollecting/fc-api-contract';
 import type { Facet } from '../sync/store.js';
 import { FIELDS, bytewise, type Row, type Value } from './figure.js';
 import type { ImportState } from './plan.js';
-import { unph } from './placeholder.js';
+import { DEMAND_ID_SHAPE } from './demand.js';
+import { ph, unph } from './placeholder.js';
 import type { Field } from './rows.js';
 
 /** Each head of an aliased figure other than S, to S. A head absent here is its own figure. */
@@ -28,20 +32,51 @@ export type Alias = ReadonlyMap<string, string>;
 
 export const NO_ALIAS: Alias = new Map();
 
+/** ph(mfc, id), or null for an id no placeholder can name. */
+export function phOf(id: string): string | null {
+  return DEMAND_ID_SHAPE.test(id) ? ph('mfc', id) : null;
+}
+
 /**
- * The alias of this import: for each row or row base held under ph(N) whose N the spine resolves
- * (`heads`) to R, the group of R, decided under S as the header says.
+ * Every placeholder head the member holds anything under: a copy's head or base, a figure value, a
+ * field base, a row base, an item or a change entry, a knowing keep. ph(N) is computed from N, so a
+ * row N the spine resolves joins its placeholder's figure whenever this set names ph(N), whatever
+ * head the row itself names (a row MFC dropped and re-listed after the spine learned N has none).
  */
-export function aliasOf(rows: readonly Row[], bases: ReadonlyMap<string, Row>, heads: ReadonlyMap<string, string>): Map<string, string> {
+export function heldPlaceholders(st: ImportState): Set<string> {
+  const out = new Set<string>();
+  const add = (head: string | undefined): void => {
+    if (head !== undefined && unph(head) !== null) out.add(head);
+  };
+  for (const [key, f] of st.facets) {
+    const m = /^(?:uf|imp\/mfc\/figure|imp\/mfc\/change)\/([^/]+)/.exec(key);
+    if (m !== null) add(m[1]);
+    else if (OCC_HEAD.test(key) && f.op === 'upsert') add((JSON.parse(f.payload) as { head_id?: string }).head_id);
+  }
+  for (const r of st.rowBases.values()) add(r.head);
+  for (const b of st.copyBases.values()) add(b.head);
+  for (const hd of st.fieldBases.keys()) add(hd);
+  for (const hd of st.items.keys()) add(hd);
+  for (const k of st.kept.values()) add(k.head);
+  return out;
+}
+
+/**
+ * The alias of this import: for each row or row base whose id N the spine resolves (`heads`) to R and
+ * whose placeholder ph(N) the row names or the member holds anything under (`held`), the group of R,
+ * decided under S as the header says.
+ */
+export function aliasOf(rows: readonly Row[], bases: ReadonlyMap<string, Row>, heads: ReadonlyMap<string, string>, held: ReadonlySet<string> = new Set()): Map<string, string> {
   const all = [...rows, ...bases.values()];
   const importHeads = new Set(all.map((r) => r.head));
   const groups = new Map<string, Set<string>>();
   for (const r of all) {
     const real = heads.get(r.id);
-    if (real === undefined || unph(r.head) !== r.id) continue;
+    const p = phOf(r.id);
+    if (real === undefined || p === null || (r.head !== p && !held.has(p))) continue;
     let g = groups.get(real);
     if (g === undefined) groups.set(real, (g = new Set()));
-    g.add(r.head);
+    g.add(p);
   }
   const out = new Map<string, string>();
   for (const [real, phs] of groups) {

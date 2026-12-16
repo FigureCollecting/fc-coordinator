@@ -125,5 +125,7 @@ export const REGISTRY: GuardEntry[] = [
   // C-3: the row bases of S, per answer.
   // The figure's latest frame (index import_frame_head_idx): the heads its import decided as one figure.
   read('answers.lastFrame', /^SELECT before FROM import_frame WHERE user_id = \$1 AND head_id = \$2 ORDER BY import_number DESC LIMIT 1$/),
+  // Before the Push's lock: which of a figure's placeholder heads the member holds a copy (occ_head index) or a figure value under.
+  read('answers.heldOf', /^SELECT occ_head AS head FROM facet_state WHERE user_id = \$1 AND occ_head = ANY\(\$2::text\[\]\) UNION SELECT split_part/),
   read('answers.rowsOf', /^SELECT mfc_id FROM import_row_base WHERE user_id = \$1 AND head_id = \$2$/),
 ];

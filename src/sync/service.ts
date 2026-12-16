@@ -227,6 +227,8 @@ export function createSyncRoutes(deps: SyncRoutesDeps): (router: ConnectRouter) 
     }
     const requestSha256 = replayDigest(req);
     const deviceHex = normaliseDeviceId(caller.deviceId);
+    // An import answer's figure, as the spine knows its placeholders now: asked before the user's lock.
+    const live = await deps.imports?.prepare(db, caller.userId, req.events.filter((e) => e.op === SyncOp.UPSERT).map((e) => e.facetKey));
 
     const write = async (tx: TxClient): Promise<Placed> => {
       await boundLockWaits(tx, PUSH_LOCK_TIMEOUT_MS);
@@ -270,7 +272,7 @@ export function createSyncRoutes(deps: SyncRoutesDeps): (router: ConnectRouter) 
           if (stands) applied.push(facet);
           results.push(result(facet.facetKey, stands ? PushOutcome.APPLIED : PushOutcome.STALE, await readFacet(tx, caller.userId, facet.facetKey)));
         } else {
-          const placed = (await deps.imports?.answer(tx, caller.userId, facet, feed)) ?? (await applyEvent(tx, caller.userId, facet, feed));
+          const placed = (await deps.imports?.answer(tx, caller.userId, facet, feed, live)) ?? (await applyEvent(tx, caller.userId, facet, feed));
           if (placed.applied) applied.push(facet);
           results.push(result(facet.facetKey, placed.applied ? PushOutcome.APPLIED : PushOutcome.STALE, placed.current));
         }

@@ -47,7 +47,7 @@ import {
   transaction,
   type SyncPool,
 } from '../sync/store.js';
-import { aliasOf, aliasState } from './alias.js';
+import { aliasOf, aliasState, heldPlaceholders } from './alias.js';
 import { recordDemand } from './demand.js';
 import { importOccId } from './occ.js';
 import { decideRows, isPlaceholderOf, labelWrites } from './placeholder.js';
@@ -133,7 +133,7 @@ export function createImportRoutes(deps: ImportRoutesDeps): (router: ConnectRout
       const decided = decideRows(rows, heads, state.rowBases);
       const { unresolved } = decided;
       // A placeholder whose id the spine now knows is one figure with its real head (./alias.ts).
-      const alias = aliasOf(decided.rows, state.rowBases, heads);
+      const alias = aliasOf(decided.rows, state.rowBases, heads, heldPlaceholders(state));
       const plan = planImport({
         state,
         rows: decided.rows,
