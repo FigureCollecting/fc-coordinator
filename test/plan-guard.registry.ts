@@ -79,7 +79,7 @@ export const REGISTRY: GuardEntry[] = [
   write('demand.purgeQuota', /^DELETE FROM import_demand_quota WHERE user_id = \$1 AND day < coalesce\(\$2::date, \(now\(\) AT TIME ZONE 'UTC'\)::date\) - 1$/),
   read('demand.quotaUsed', /^SELECT released FROM import_demand_quota WHERE user_id = \$1 AND day = coalesce\(\$2::date, \(now\(\) AT TIME ZONE 'UTC'\)::date\)$/),
   read('demand.known', /^SELECT mfc_id FROM mfc_demand WHERE mfc_id = ANY\(\$1::text\[\]\)$/),
-  write('demand.record', /^INSERT INTO mfc_demand \(mfc_id\) SELECT id FROM unnest\(\$1::text\[\]\) AS id ORDER BY id ON CONFLICT/),
+  write('demand.record', /^INSERT INTO mfc_demand \(mfc_id, priority\) SELECT t\.id, t\.p FROM unnest\(\$1::text\[\], \$2::smallint\[\]\) AS t\(id, p\) ORDER BY t\.id ON CONFLICT/),
   write('demand.quota', /^INSERT INTO import_demand_quota \(user_id, day, released\) VALUES/),
 
   // ── the daily demand top-up (src/import/demand-topup.ts): an hourly sweep of every due member ──
@@ -93,8 +93,8 @@ export const REGISTRY: GuardEntry[] = [
     reason: 'IMPORT-FILL U2A: one keyset pass over members per hourly sweep; a due-member list comes with U3 (owner: coordinator import)',
     until: '2027-03-31',
   }),
-  // The day's window reads the member's placeholder bases (at most 20,000) to return at most 2,000.
-  read('topup.candidates', /^WITH b AS \( SELECT b\.mfc_id, b\.head_id::text AS head, row_number\(\) OVER \(ORDER BY b\.import_number, b\.mfc_id\) - 1 AS pos/),
+  // The day's window reads the member's placeholder bases (at most 20,000) to return at most max(2,000, quota), Owned first.
+  read('topup.candidates', /^WITH b AS \( SELECT b\.mfc_id, b\.head_id::text AS head, b\.kind, row_number\(\) OVER \(ORDER BY b\.import_number, b\.mfc_id\) - 1 AS pos/),
   read('topup.quotaUsed', /^SELECT released FROM import_demand_quota WHERE user_id = \$2 AND day = coalesce\(\$1::date, \(now\(\) AT TIME ZONE 'UTC'\)::date\)$/),
 
   // ── late edits (src/import/holds.ts) ────────────────────────────────────────────────────────
