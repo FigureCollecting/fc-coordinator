@@ -288,6 +288,93 @@ describe('F5c: the alias target is itself an import head (N merged into M)', () 
   }, 240_000);
 });
 
+describe('Push answers on an aliased figure: decided whole, as the twin', () => {
+  /**
+   * The member's figure a: import 1 Count 1 score 7 (a placeholder in P), the spine learns a, the app adds a copy
+   * and writes score 9 under the card head, MFC then says Count 2 and score 8: a conflict (the score). The member
+   * answers it; then the same export is imported again, which must be unchanged.
+   */
+  const scenario = async (twin: boolean, choice: 'keep' | 'take' | 'per_copy') => {
+    const u = await SyncCaller.enrol(h);
+    const [a] = ids(1, twin);
+    const [stay] = ids(1, false);
+    const [hit] = ids(1, true);
+    ok(await u.importMfcExport({ csvText: mfcCsv([row(a!, { score: '7/10' }), row(stay!), row(hit!)]), exportDate: '2026-12-01' }));
+    known.set(a!, headFor(a!));
+    const { cursor } = await drain(u);
+    const appOcc = randomUUID();
+    ok(
+      await u.push({
+        clientId: randomUUID(),
+        events: [
+          edit(u, `occ/${appOcc}/head`, { head_id: headFor(a!) }, cursor),
+          edit(u, `occ/${appOcc}/status`, { status: 'owned' }, cursor),
+          edit(u, `uf/${headFor(a!)}/score`, { score: 9 }, cursor),
+        ],
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 1_100));
+    const csv = mfcCsv([row(a!, { count: '2', score: '8/10' }), row(stay!), row(hit!)]);
+    const second = ok(await u.importMfcExport({ csvText: csv, exportDate: '2026-12-10' }));
+    const item = second.review.flatMap((g) => g.items)[0];
+    const { cursor: c2 } = await drain(u);
+    const body =
+      choice === 'per_copy'
+        ? { item: 'figure', rev: item?.rev ?? 'none', choice, copies: [{ occ: appOcc, status: 'former' }], fields: { score: 'app' } }
+        : { item: 'figure', rev: item?.rev ?? 'none', choice };
+    const answered = ok(await u.push({ clientId: randomUUID(), events: [edit(u, `res/mfc/${item?.headId ?? headFor(a!)}`, body, c2)] }));
+    await new Promise((r) => setTimeout(r, 1_100));
+    const third = ok(await u.importMfcExport({ csvText: csv, exportDate: '2026-12-11' }));
+    const all = fold((await drain(u)).events);
+    return {
+      raised: second.conflictsRaised,
+      outcome: answered.results.map((r) => r.outcome),
+      after: shownFigure(all, [headFor(a!), ph('mfc', a!)]),
+      third: counts(third),
+    };
+  };
+  for (const choice of ['take', 'keep', 'per_copy'] as const) {
+    it(`${choice}: the copies and the score as the twin's, and the next import of the same export unchanged`, async () => {
+      const R = await scenario(true, choice);
+      const P = await scenario(false, choice);
+      expect(R.raised).toBe(1);
+      expect(R.outcome).toEqual([PushOutcome.APPLIED]);
+      // per_copy retires the app's own copy (former); keep and take leave both copies owned.
+      expect(R.after.owned).toBe(choice === 'per_copy' ? 1 : 2);
+      expect.soft(P.raised).toBe(R.raised);
+      expect.soft(P.outcome).toEqual(R.outcome);
+      expect.soft(P.after, 'copies and score after the answer').toEqual(R.after);
+      expect.soft(P.third, 'the next import').toEqual(R.third);
+    }, 240_000);
+  }
+
+  it('undo of a change entry on an aliased figure: as the twin', async () => {
+    const run = async (twin: boolean) => {
+      const u = await SyncCaller.enrol(h);
+      const [a] = ids(1, twin);
+      const [hit] = ids(1, true);
+      ok(await u.importMfcExport({ csvText: mfcCsv([row(a!, { count: '2' }), row(hit!)]), exportDate: '2026-12-01' }));
+      known.set(a!, headFor(a!));
+      const { cursor } = await drain(u);
+      const appOcc = randomUUID();
+      ok(await u.push({ clientId: randomUUID(), events: [edit(u, `occ/${appOcc}/head`, { head_id: headFor(a!) }, cursor), edit(u, `occ/${appOcc}/status`, { status: 'wished' }, cursor)] }));
+      await new Promise((r) => setTimeout(r, 1_100));
+      // MFC alone lowers the Count to 1: a change entry, undone by the member.
+      const second = ok(await u.importMfcExport({ csvText: mfcCsv([row(a!), row(hit!)]), exportDate: '2026-12-10' }));
+      const change = second.applied[0];
+      const { cursor: c2 } = await drain(u);
+      const undo = ok(await u.push({ clientId: randomUUID(), events: [edit(u, `res/mfc/${change?.headId ?? headFor(a!)}`, { item: 'change', rev: change?.rev ?? 'none', choice: 'undo' }, c2)] }));
+      const all = fold((await drain(u)).events);
+      const wished = shownFigure(all, [headFor(a!), ph('mfc', a!)]);
+      return { applied: second.applied.length, outcome: undo.results.map((r) => r.outcome), after: wished };
+    };
+    const R = await run(true);
+    const P = await run(false);
+    expect(R.applied).toBe(1);
+    expect(P).toEqual(R);
+  }, 240_000);
+});
+
 const phRef = (id: string) => ({ ref: { case: 'headId' as const, value: ph('mfc', id) } });
 const demandRows = async () =>
   (await db.admin.query<{ r: string }>(`SELECT row_to_json(d)::text AS r FROM mfc_demand d ORDER BY mfc_id`)).rows.map((x) => x.r);

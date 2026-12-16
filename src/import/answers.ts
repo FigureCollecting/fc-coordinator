@@ -23,11 +23,12 @@ import { canonicalVersion, SERVER_DEVICE_ID } from '@figurecollecting/fc-api-con
 import { applyEvent, readFacet, serverNow, type Facet, type FeedTransaction, type SqlClient } from '../sync/store.js';
 import { decide, emptyEffect, finalKinds, keepEffect, keptByAnswer, keptEndedByRealign, KINDS, lackedRows, mergeEffects, mfcField, realign, takeEffect, View, type Effect } from './figure.js';
 import { importOccId } from './occ.js';
-import { CHANGE_ITEM_PREFIX, FIGURE_ITEM_PREFIX, rowsOfSide, type KeptCopy } from './plan.js';
+import { aliasState } from './alias.js';
+import { CHANGE_ITEM_PREFIX, FIGURE_ITEM_PREFIX, rowsOfSide, type ImportState, type KeptCopy, type Row } from './plan.js';
 import type { Field, Kind } from './rows.js';
 import type { HoldPolicy } from '../sync/service.js';
 import { createLatePolicy } from './holds.js';
-import { keptEndedBy } from './replay.js';
+import { keptEndedBy, type FrameBefore } from './replay.js';
 import { pendingReview, readFigureState, saveBases, saveKept } from './store.js';
 import { writeVersion } from './version.js';
 import { render, type Listed, type Shown, type Write } from './writes.js';
@@ -104,8 +105,18 @@ export function createImportHooks(occIdKey: Uint8Array | null): ImportHooks {
 
       const head = await tx.query<{ side: string }>('SELECT side FROM import_figure_item WHERE user_id = $1 AND head_id = $2', [userId, S]);
       const sideIds = head.rows.length > 0 ? Object.keys(JSON.parse(head.rows[0]!.side) as object) : [];
-      const st = await readFigureState(tx, userId, S, [...sideIds, ...(await rowIdsOf(tx, userId, S))]);
+      // A placeholder's figure is answered whole, as the import that decided it last saw it (./alias.ts):
+      // the heads its frame names, read as S. The STORED group: an answer never asks the spine.
+      const frame = await lastFrame(tx, userId, S);
+      const members = frame?.alias ?? [];
+      const parts = [await readFigureState(tx, userId, S, [...sideIds, ...(await rowIdsOf(tx, userId, S))])];
+      for (const hd of members) parts.push(await readFigureState(tx, userId, hd, await rowIdsOf(tx, userId, hd)));
+      const own = combine(parts);
+      const alias = new Map(members.map((hd) => [hd, S]));
+      const st = aliasState(own, alias);
       const v = new View(st);
+      // Each row keeps the head it names when its base moves (the BASE RULE).
+      const headOfRow = (r: Row): Row => ({ ...r, head: own.rowBases.get(r.id)?.head ?? frame?.rows.find((x) => x.id === r.id)?.head ?? S });
       const shown = { edited_at: ans.edited_at, tz: ans.tz };
 
       if (ans.item === 'figure') {
@@ -151,7 +162,7 @@ export function createImportHooks(occIdKey: Uint8Array | null): ImportHooks {
         const add = new Map<string, KeptCopy>([...keptByAnswer(ans.choice, item.comps, d.removals, final)].map(([c, kind]) => [c, { head: S, kind }]));
         const gone = keptEndedByRealign(new Map([...st.kept, ...add]), final, bases.copyBases);
         await saveBases(tx, userId, item.raised, {
-          rows: exp,
+          rows: exp.map(headOfRow),
           rowsGone: lackedRows(exp, baseRows).map((r) => r.id),
           copies: bases.copyBases,
           fields: [...bases.fieldBases].map(([field, value]) => ({ head: S, field, value })),
@@ -208,6 +219,28 @@ export function createImportHooks(occIdKey: Uint8Array | null): ImportHooks {
 /** An answer's writes: the server's clock, the reserved server device, minted above each facet. */
 async function answerVersion(tx: SqlClient): Promise<string> {
   return canonicalVersion({ instant: (await serverNow(tx)).iso, counter: 0, deviceId: SERVER_DEVICE_ID });
+}
+
+/** S's frame of its latest import (import_frame.before), or null: no frame, or one from before migration 0006. */
+async function lastFrame(tx: SqlClient, userId: string, S: string): Promise<FrameBefore | null> {
+  const { rows } = await tx.query<{ before: FrameBefore | null }>(
+    'SELECT before FROM import_frame WHERE user_id = $1 AND head_id = $2 ORDER BY import_number DESC LIMIT 1',
+    [userId, S],
+  );
+  return rows[0]?.before ?? null;
+}
+
+/** The states of one figure's heads as one state: every head's facets, bases, items and keeps. */
+function combine(parts: readonly ImportState[]): ImportState {
+  const union = <K, V>(pick: (s: ImportState) => ReadonlyMap<K, V>): Map<K, V> => new Map(parts.flatMap((s) => [...pick(s)]));
+  return {
+    facets: union((s) => s.facets),
+    rowBases: union((s) => s.rowBases),
+    copyBases: union((s) => s.copyBases),
+    fieldBases: union((s) => s.fieldBases),
+    items: union((s) => s.items),
+    kept: union((s) => s.kept),
+  };
 }
 
 async function rowIdsOf(tx: SqlClient, userId: string, S: string): Promise<string[]> {

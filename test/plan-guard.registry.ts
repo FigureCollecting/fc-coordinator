@@ -123,5 +123,7 @@ export const REGISTRY: GuardEntry[] = [
   read('answers.itemSide', /^SELECT side FROM import_figure_item WHERE user_id = \$1 AND head_id = \$2$/),
   read('answers.keptOf', /^SELECT occ_id, head_id, kind FROM import_kept_copy WHERE user_id = \$1 AND occ_id = ANY\(\$2::uuid\[\]\)$/),
   // C-3: the row bases of S, per answer.
+  // The figure's latest frame (index import_frame_head_idx): the heads its import decided as one figure.
+  read('answers.lastFrame', /^SELECT before FROM import_frame WHERE user_id = \$1 AND head_id = \$2 ORDER BY import_number DESC LIMIT 1$/),
   read('answers.rowsOf', /^SELECT mfc_id FROM import_row_base WHERE user_id = \$1 AND head_id = \$2$/),
 ];
