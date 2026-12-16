@@ -63,7 +63,11 @@ const OCC_HEAD = /^occ\/[^/]+\/head$/;
 /** The state as the import decides on it: every head of a group read as its S (see the header). */
 export function aliasState(st: ImportState, alias: Alias): ImportState {
   if (alias.size === 0) return st;
-  const canon = (h: string): string => alias.get(h) ?? h;
+  /** `x` with its head read as S, or `x` itself when its head is its own figure. */
+  const asS = <T extends { head: string }>(x: T): T => {
+    const S = alias.get(x.head);
+    return S === undefined ? x : { ...x, head: S };
+  };
   const facets = new Map<string, Facet>(st.facets);
   for (const [key, f] of st.facets) {
     if (!OCC_HEAD.test(key) || f.op !== 'upsert') continue;
@@ -97,10 +101,10 @@ export function aliasState(st: ImportState, alias: Alias): ImportState {
   }
   return {
     facets,
-    rowBases: new Map([...st.rowBases].map(([id, r]) => [id, alias.has(r.head) ? { ...r, head: canon(r.head) } : r])),
-    copyBases: new Map([...st.copyBases].map(([occ, b]) => [occ, alias.has(b.head) ? { ...b, head: canon(b.head) } : b])),
+    rowBases: new Map([...st.rowBases].map(([id, r]) => [id, asS(r)])),
+    copyBases: new Map([...st.copyBases].map(([occ, b]) => [occ, asS(b)])),
     fieldBases,
     items: st.items,
-    kept: new Map([...st.kept].map(([occ, k]) => [occ, alias.has(k.head) ? { ...k, head: canon(k.head) } : k])),
+    kept: new Map([...st.kept].map(([occ, k]) => [occ, asS(k)])),
   };
 }
