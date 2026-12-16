@@ -9,29 +9,34 @@
 //     have placeholder row bases and no import_demand_quota row for the UTC day (an import that
 //     recorded demand, or an earlier sweep, wrote one). So a member waits at most from UTC midnight to
 //     the end of the next sweep; one skipped (below) is tried again by the next sweep.
-//   - Per member: the candidates are their placeholder row bases whose id is not in mfc_demand in any
-//     state, Owned first, then Ordered, then Wished (U3-1), each class in THE WINDOW's order. Reads
-//     ROW BASES only, never facets: a head a client pushed never creates demand. The spine is asked
-//     about them OUTSIDE any transaction (an id it knows is never asked of MFC again), 500 at a time,
-//     at most C of them, stopping once the day's quota is covered.
-//   - C = max(TOPUP_LOOKUP_CAP, the daily quota), so a quota above 2,000 can be filled.
-//   - KNOWN LIMIT until U3-4 excludes the ids the spine knows: a member with C or more Owned
-//     placeholders the spine knows and mfc_demand never held looks up only those each day, and their
-//     Ordered and Wished ids wait. (An id the dispatch sent stays in mfc_demand and is never a
-//     candidate again, so this takes ids the spine learned by some other path.)
+//   - Per member: the day's candidates are the first C of their placeholder row bases whose id is not
+//     in mfc_demand in any state, in THE WINDOW's order (below), exactly as 1df1785 takes them; THEN
+//     those C are ordered Owned, Ordered, Wished (U3-1), window order within a class. The class order
+//     must never come before the LIMIT: ids the spine knows stay candidates for good, so a class-first
+//     read lets known Owned ids fill the C slots every day and the Ordered and Wished ids behind them
+//     are never looked up (CHAL1 B1). Reads ROW BASES only, never facets: a head a client pushed never
+//     creates demand. The spine is asked about them OUTSIDE any transaction (an id it knows is never
+//     asked of MFC again), 500 at a time, stopping once the day's quota is covered.
+//   - C = max(TOPUP_LOOKUP_CAP, Q), Q = the daily quota, so a quota above 2,000 can be filled.
 //   - THE WINDOW (an id the spine knows stays a placeholder for good and is never queued, so it must
 //     never hold the ids behind it back): number the member's n placeholder row bases 0..n-1, oldest
 //     import first, then id, queued ones included. The day's scan starts at position
-//     (D mod ceil(n / C)) * C, D = days since 1970-01-01, C = TOPUP_LOOKUP_CAP, and runs on through
-//     the list cyclically, skipping queued ids. Each window of C positions is a start once every
-//     ceil(n / C) days, and an unknown id in it is reached within C lookups from its start unless
-//     a day's quota of unknown ids ahead of it in that window took the day. With every row base of one
-//     class, n <= 20,000 (PLACEHOLDER_BUDGET.perMember), C = 2,000 and nothing else spending the
-//     member's quota, every unknown id is queued within 4 * ceil(n / 2,000) <= 40 days of the member's
-//     last import, whatever the spine knows (sooner with a quota above 500); a list of at most C
-//     placeholders is always scanned oldest import first, by class. The bound assumes
-//     the list does not change in that time (no import in between): an import that changes n or
-//     renumbers rows restarts it, and queues its own unknown placeholders itself.
+//     (D mod ceil(n / C)) * C, D = days since 1970-01-01, and runs on through the list cyclically,
+//     skipping queued ids, so it holds every not-yet-queued id of the starting window. Each window of
+//     C positions is a start once every ceil(n / C) days. Each day either queues Q ids or looks up all
+//     C candidates and queues every unknown one among them, the starting window's included.
+//   - THE BOUND, whatever the spine knows and whatever the classes (n <= 20,000, PLACEHOLDER_BUDGET
+//     .perMember; nothing else spending the member's quota; the list unchanged, since an import that
+//     changes n or renumbers rows restarts it and queues its own unknown placeholders itself), with
+//     U = the member's unknown placeholders:
+//       Q >= C (the default 2,000): every unknown id is queued by the day its window starts, so within
+//         ceil(n / C) days: 4 days for 8,000 rows, 10 days for 20,000.
+//       Q < C: within ceil(U / Q) + ceil(n / C) days (at most ceil(U / Q) days queue a full quota; the
+//         next start of a window after them queues all of its unknown ids).
+//   - THE PRICE of window first: an Owned id in a later window waits for its window to start, while
+//     today's Wished ids go first: at most ceil(n / C) days at the default quota (4 days for 8,000 rows,
+//     10 for 20,000). Within a day's window Owned goes first, and recordDemand cuts the quota Wished
+//     first.
 //   - Then ONE short transaction under the member's lock, as an import takes it (lock_timeout bounded):
 //     recordDemand re-reads the day's quota, adds what is left, and writes the day's quota row even
 //     at 0, so a member is looked at once a day.
@@ -114,16 +119,18 @@ const DUE = `SELECT u.id FROM app_user u
     AND NOT EXISTS (SELECT 1 FROM import_demand_quota q WHERE q.user_id = u.id AND q.day = ${DAY})
     AND u.id > $5::uuid
   ORDER BY u.id LIMIT $4`;
-/** The day's scan: Owned, Ordered, Wished, each in THE WINDOW's order (head of this file). $4 = C, $5 = the day (null = the database's). */
+/** The day's scan: the first C in THE WINDOW's order (w), then those C by class (head of this file). $4 = C, $5 = the day (null = the database's). */
 const CANDIDATES = `WITH b AS (
     SELECT b.mfc_id, b.head_id::text AS head, b.kind,
            row_number() OVER (ORDER BY b.import_number, b.mfc_id) - 1 AS pos, count(*) OVER () AS n
-      FROM import_row_base b WHERE b.user_id = $1 AND b.head_id BETWEEN $2::uuid AND $3::uuid)
-  SELECT b.mfc_id, b.head, b.kind FROM b
-  WHERE NOT EXISTS (SELECT 1 FROM mfc_demand d WHERE d.mfc_id = b.mfc_id)
-  ORDER BY CASE b.kind WHEN 'owned' THEN 0 WHEN 'ordered' THEN 1 ELSE 2 END,
-           (b.pos - ((coalesce($5::date, (now() AT TIME ZONE 'UTC')::date) - date '1970-01-01') % ((b.n + $4 - 1) / $4)) * $4 + b.n) % b.n
-  LIMIT $4`;
+      FROM import_row_base b WHERE b.user_id = $1 AND b.head_id BETWEEN $2::uuid AND $3::uuid),
+  w AS (
+    SELECT b.mfc_id, b.head, b.kind,
+           (b.pos - ((coalesce($5::date, (now() AT TIME ZONE 'UTC')::date) - date '1970-01-01') % ((b.n + $4 - 1) / $4)) * $4 + b.n) % b.n AS r
+      FROM b WHERE NOT EXISTS (SELECT 1 FROM mfc_demand d WHERE d.mfc_id = b.mfc_id)
+     ORDER BY r LIMIT $4)
+  SELECT w.mfc_id, w.head, w.kind FROM w
+  ORDER BY CASE w.kind WHEN 'owned' THEN 0 WHEN 'ordered' THEN 1 ELSE 2 END, w.r`;
 const LEFT = `SELECT released FROM import_demand_quota WHERE user_id = $2 AND day = ${DAY}`;
 
 /** The sweep's one log line: counts only, at warn when a member was skipped. */

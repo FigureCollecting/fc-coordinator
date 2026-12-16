@@ -117,7 +117,8 @@ export const fetchScrapePost: ScrapePost = async (config, url) => {
 const PURGE = "DELETE FROM import_demand_quota WHERE day < (now() AT TIME ZONE 'UTC')::date - 1";
 // THE PICK (U3-1, 0012's mfc_demand_pick_idx): pending rows by day plus twice the status class, then id.
 export const PICK = "SELECT mfc_id FROM mfc_demand WHERE state = 'pending' ORDER BY first_requested_on + 2 * priority, mfc_id LIMIT $1";
-const STAMP = "UPDATE mfc_demand SET dispatched_at = now(), dispatches = dispatches + 1, state = 'dispatched' WHERE mfc_id = $1 AND dispatches = 0";
+// The stamp matches the pick (state = 'pending'), so a picked row is always stamped and never sent twice.
+const STAMP = "UPDATE mfc_demand SET dispatched_at = now(), dispatches = dispatches + 1, state = 'dispatched' WHERE mfc_id = $1 AND state = 'pending'";
 const WAITING = "SELECT count(*)::integer AS n FROM mfc_demand WHERE dispatches = 0 AND first_requested_on < (now() AT TIME ZONE 'UTC')::date - 1";
 
 /** One dispatch run: see the head of this file. */

@@ -268,6 +268,18 @@ describe('A6: what mfc_demand holds', () => {
     expect((await demandOf([x!])).get(x!)?.priority).toBe(1);
   });
 
+  it('CHAL1 S3: a same-day repeat at the same or a higher class writes no row version (xmin unchanged)', async () => {
+    const [x] = misses(1);
+    const a = await enrolled();
+    const b = await enrolled();
+    await transaction(db.app, (tx) => recordDemand(tx, a, [{ id: x!, kind: 'ordered' }], 2_000));
+    const xmin = async () => (await db.admin.query<{ x: string }>('SELECT xmin::text AS x FROM mfc_demand WHERE mfc_id = $1', [x])).rows[0]!.x;
+    const before = await xmin();
+    await transaction(db.app, (tx) => recordDemand(tx, b, [{ id: x!, kind: 'ordered' }], 2_000));
+    await transaction(db.app, (tx) => recordDemand(tx, b, [{ id: x!, kind: 'wished' }], 2_000));
+    expect(await xmin()).toBe(before);
+  });
+
   it('a repeat never re-arms a sent row: state, dispatches and dispatched_at stay as the dispatch left them', async () => {
     const [x] = misses(1);
     const a = await enrolled();
@@ -339,6 +351,59 @@ describe('the top-up fills a quota above its 2,000 lookups', () => {
     expect(await quota(m)).toEqual([{ day, released: 2_500 }]);
     await db.admin.query('DELETE FROM import_row_base WHERE user_id = $1', [m]);
   });
+});
+
+describe('CHAL1 B1: the top-up keeps 1df1785\'s window for any mix of classes', () => {
+  /** Days from `from` (inclusive) until every id of `targets` is in mfc_demand, sweeping once a day; 0 = never within `max`. */
+  async function daysUntilQueued(targets: readonly string[], from: string, max: number, quota: number): Promise<number> {
+    for (let d = 0; d < max; d += 1) {
+      const day = new Date(Date.parse(`${from}T00:00:00Z`) + d * 86_400_000).toISOString().slice(0, 10);
+      await sweepDemand(topup({ day: () => day, quota }));
+      if ((await demandOf(targets)).size === targets.length) return d + 1;
+    }
+    return 0;
+  }
+  /** A deterministic PRNG (LCG), so a failing mix can be replayed. */
+  function rng(seed: number): () => number {
+    let s = seed;
+    return () => {
+      s = (s * 1103515245 + 12345) & 0x7fffffff;
+      return s / 0x80000000;
+    };
+  }
+
+  it("the challenger's fixture: 1,500 known Owned and 600 known Wished ahead of 100 unknown Wished, all 100 queued on day 1", async () => {
+    // 4,000 row bases of one import, ids of one width, so a base's window position is its id order.
+    const id = (p: number) => String(9_000_000 + p);
+    const list = Array.from({ length: 4_000 }, (_, p) => ({ id: id(p), kind: (p >= 2_000 && p < 3_500 ? 'owned' : 'wished') as 'owned' | 'wished' }));
+    const targets = list.slice(600, 700).map((x) => x.id);
+    for (const t of targets) unknown.add(t);
+    const m = await seedMember(list);
+    expect(await daysUntilQueued(targets, '2027-02-01', 10, 2_000)).toBe(1);
+    await db.admin.query('DELETE FROM import_row_base WHERE user_id = $1', [m]);
+  }, 120_000);
+
+  for (const [quota, seed] of [
+    [2_000, 11],
+    [2_000, 12],
+    [500, 13],
+  ] as const) {
+    it(`any mix (seed ${seed}, quota ${quota}): 6,000 bases of random class, 25 % unknown, all queued within the bound in demand-topup.ts`, async () => {
+      const next = rng(seed);
+      const kinds = ['owned', 'ordered', 'wished'] as const;
+      const base = 9_100_000 + seed * 10_000;
+      const list = Array.from({ length: 6_000 }, (_, p) => ({ id: String(base + p), kind: kinds[Math.floor(next() * 3)]! }));
+      const targets = list.filter(() => next() < 0.25).map((x) => x.id);
+      for (const t of targets) unknown.add(t);
+      const m = await seedMember(list);
+      // C = max(2,000, quota) = 2,000 here: 3 windows. THE BOUND: Q >= C: ceil(n / C); Q < C: ceil(U / Q) + ceil(n / C).
+      const windows = Math.ceil(6_000 / 2_000);
+      const bound = quota >= 2_000 ? windows : Math.ceil(targets.length / quota) + windows;
+      const took = await daysUntilQueued(targets, '2027-03-01', bound, quota);
+      await db.admin.query('DELETE FROM import_row_base WHERE user_id = $1', [m]);
+      expect(took, `${targets.length} unknown ids, bound ${bound} days`).toBeGreaterThan(0);
+    }, 240_000);
+  }
 });
 
 describe('A1: 2,000 unknown ids at import, the 2,001st by the next day\'s top-up', () => {
@@ -426,6 +491,21 @@ describe('A5: the dispatch pick ages by day and class', () => {
     expect(counts).toMatchObject({ selected: 5, sent: 5, stopped: 'none' });
     // 103 and 104 tie on the key: id breaks it.
     expect(posted).toEqual(['101', '102', '103', '104', '105']);
+  });
+
+  it('CHAL1 S1: a picked row is always stamped, a pending row with dispatches 1 included: it is sent once, never again', async () => {
+    await db.admin.query('DELETE FROM mfc_demand');
+    await db.admin.query("INSERT INTO mfc_demand (mfc_id, dispatches, state) VALUES ('777', 1, 'pending')");
+    const posted: string[] = [];
+    const cfg: DispatchConfig = { scrapeUrl: 'http://127.0.0.1:9/ingest/scrape', perRun: 50, timeoutMs: 1_000 };
+    const post = (_c: DispatchConfig, url: string) => {
+      posted.push(url.slice(url.lastIndexOf('/') + 1));
+      return Promise.resolve(202);
+    };
+    expect(await dispatchDemand(db.app as never, cfg, post)).toMatchObject({ selected: 1, sent: 1 });
+    expect(await dispatchDemand(db.app as never, cfg, post)).toMatchObject({ selected: 0, sent: 0 });
+    expect(posted).toEqual(['777']);
+    expect((await db.admin.query('SELECT state, dispatches FROM mfc_demand WHERE mfc_id = $1', ['777'])).rows).toEqual([{ state: 'dispatched', dispatches: 2 }]);
   });
 
   it("the dispatch's pick uses the pick index", async () => {
