@@ -9,15 +9,17 @@
 // fc1d0001-HHHH-8HHH-8HHH-00000000HHHH. Spine product ids are v4 and app-minted heads v5, so neither is
 // ever one. `unph` decodes only a head that re-encodes byte-equal; anything else is not a placeholder.
 //
-// THE BUDGET (one import cannot turn 2 MiB of junk ids into unbounded writes): in export line order,
-// at most PLACEHOLDER_BUDGET.newPerImport new placeholders and copiesPerImport placeholder copies an
-// import, and at most perMember placeholder row bases a member. A row beyond it stays unresolved
-// no_product, exactly as before placeholders, and is not asked for.
+// THE BUDGET (one import cannot turn 2 MiB of junk ids into unbounded writes): at most
+// PLACEHOLDER_BUDGET.newPerImport new placeholders and copiesPerImport placeholder copies an import,
+// and at most perMember placeholder row bases a member. newPerImport = perMember (U3-2), so one
+// import can bring a member to the cap. Where it bites it is spent Owned rows first, then Ordered,
+// then Wished, each in export line order. A row beyond it stays unresolved no_product, exactly as
+// before placeholders, and is not asked for.
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { Ajv2020 } from 'ajv/dist/2020.js';
 import { USER_FACET_PAYLOAD_SCHEMAS } from '@figurecollecting/fc-api-contract';
-import { DEMAND_ID_SHAPE, type DemandAsk } from './demand.js';
+import { DEMAND_ID_SHAPE, DEMAND_PRIORITY, type DemandAsk } from './demand.js';
 import type { Row } from './plan.js';
 import type { ExportRow } from './rows.js';
 import type { Write } from './writes.js';
@@ -52,7 +54,7 @@ export interface Budget {
   copiesPerImport: number;
   perMember: number;
 }
-export const PLACEHOLDER_BUDGET: Budget = Object.freeze({ newPerImport: 5_000, copiesPerImport: 10_000, perMember: 20_000 });
+export const PLACEHOLDER_BUDGET: Budget = Object.freeze({ newPerImport: 20_000, copiesPerImport: 40_000, perMember: 20_000 });
 
 export interface Unresolved {
   row: ExportRow;
@@ -80,55 +82,52 @@ export interface Decided {
  * base becomes ph(id) within the budget; a row with no spine head and a REAL base stands on it.
  */
 export function decideRows(rows: readonly ExportRow[], heads: ReadonlyMap<string, string>, bases: ReadonlyMap<string, Row>, budget: Budget = PLACEHOLDER_BUDGET): Decided {
-  const out: Decided = { rows: [], keepIds: [], unresolved: [], spineResolved: 0, demand: [], created: [] };
   let members = [...bases.values()].filter((b) => isPlaceholderOf(b.head, b.id)).length;
   let created = 0;
   let copies = 0;
-  const miss = (r: ExportRow, reason: string): void => {
-    out.unresolved.push({ row: r, reason });
-    if (reason !== 'invalid_id' && reason !== 'duplicate_id') out.keepIds.push(r.id!);
-  };
 
-  for (const r of rows) {
-    if (r.reason !== undefined) {
-      miss(r, r.reason);
-      continue;
-    }
+  type Verdict =
+    | { miss: string }
+    | { head: string; demand: boolean; spine: boolean; created?: boolean };
+  const decide = (r: ExportRow): Verdict => {
+    if (r.reason !== undefined) return { miss: r.reason };
     const id = r.id!;
     const count = r.count!;
     const head = heads.get(id);
     const base = bases.get(id);
-    const row = (h: string): Row => ({ id, head: h, kind: r.kind, count, fields: r.fields });
     if (base !== undefined && isPlaceholderOf(base.head, id)) {
       const more = Math.max(0, count - base.count);
-      if (copies + more > budget.copiesPerImport) {
-        miss(r, 'no_product');
-        continue;
-      }
+      if (copies + more > budget.copiesPerImport) return { miss: 'no_product' };
       copies += more;
-      out.rows.push(row(base.head));
-      if (head === undefined) out.demand.push({ id, kind: r.kind });
-      else out.spineResolved += 1;
-    } else if (head !== undefined) {
-      out.rows.push(row(head));
-      out.spineResolved += 1;
-    } else if (
-      base === undefined &&
-      DEMAND_ID_SHAPE.test(id) &&
-      created < budget.newPerImport &&
-      members < budget.perMember &&
-      copies + count <= budget.copiesPerImport
-    ) {
-      const p = ph('mfc', id);
+      return { head: base.head, demand: head === undefined, spine: head !== undefined };
+    }
+    if (head !== undefined) return { head, demand: false, spine: true };
+    if (base === undefined && DEMAND_ID_SHAPE.test(id) && created < budget.newPerImport && members < budget.perMember && copies + count <= budget.copiesPerImport) {
       created += 1;
       members += 1;
       copies += count;
-      out.rows.push(row(p));
-      out.demand.push({ id, kind: r.kind });
-      out.created.push({ head: p, title: r.title });
-    } else {
-      miss(r, 'no_product');
+      return { head: ph('mfc', id), demand: true, spine: false, created: true };
     }
+    return { miss: 'no_product' };
+  };
+
+  // The budget is spent Owned first, then Ordered, then Wished, each in line order (U3-2), so where
+  // it bites the member's own figures are the ones held; what is decided is reported in line order.
+  const verdicts = new Map<ExportRow, Verdict>();
+  for (const r of [...rows].sort((a, b) => DEMAND_PRIORITY[a.kind] - DEMAND_PRIORITY[b.kind])) verdicts.set(r, decide(r));
+
+  const out: Decided = { rows: [], keepIds: [], unresolved: [], spineResolved: 0, demand: [], created: [] };
+  for (const r of rows) {
+    const v = verdicts.get(r)!;
+    if ('miss' in v) {
+      out.unresolved.push({ row: r, reason: v.miss });
+      if (v.miss !== 'invalid_id' && v.miss !== 'duplicate_id') out.keepIds.push(r.id!);
+      continue;
+    }
+    out.rows.push({ id: r.id!, head: v.head, kind: r.kind, count: r.count!, fields: r.fields });
+    if (v.spine) out.spineResolved += 1;
+    if (v.demand) out.demand.push({ id: r.id!, kind: r.kind });
+    if (v.created === true) out.created.push({ head: v.head, title: r.title });
   }
   return out;
 }

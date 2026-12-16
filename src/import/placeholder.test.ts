@@ -139,8 +139,56 @@ describe('decideRows', () => {
   describe('the placeholder budget (F14), in export line order', () => {
     const small: Budget = { newPerImport: 3, copiesPerImport: 10, perMember: 5 };
 
-    it('the real budget is 5,000 new, 10,000 copies, 20,000 a member', () => {
-      expect(PLACEHOLDER_BUDGET).toEqual({ newPerImport: 5_000, copiesPerImport: 10_000, perMember: 20_000 });
+    it('U3-2: the real budget is 20,000 new, 40,000 copies, 20,000 a member: one import can reach the member cap', () => {
+      expect(PLACEHOLDER_BUDGET).toEqual({ newPerImport: 20_000, copiesPerImport: 40_000, perMember: 20_000 });
+    });
+
+    describe('U3-2: where the budget bites it is taken Owned first, then Ordered, then Wished, each in line order', () => {
+      const W = (id: string, extra: Partial<ExportRow> = {}) => r(id, { kind: 'wished', rawStatus: 'Wished', ...extra });
+      const O = (id: string, extra: Partial<ExportRow> = {}) => r(id, { kind: 'ordered', rawStatus: 'Ordered', ...extra });
+
+      it('at the new-placeholder limit: Owned rows past the limit in line order still get theirs; rows, demand and labels stay in line order', () => {
+        const d = decideRows([W('1'), O('2'), r('3'), W('4'), r('5'), O('6')], new Map(), new Map(), small);
+        expect(d.rows.map((x) => x.id)).toEqual(['2', '3', '5']);
+        expect(d.unresolved.map((u) => [u.row.id, u.reason])).toEqual([
+          ['1', 'no_product'],
+          ['4', 'no_product'],
+          ['6', 'no_product'],
+        ]);
+        expect(demanded(d)).toEqual(['2', '3', '5']);
+        expect(d.created.map((c) => c.head)).toEqual(['2', '3', '5'].map((id) => ph('mfc', id)));
+        expect(d.keepIds).toEqual(['1', '4', '6']);
+      });
+
+      it('at the member cap', () => {
+        const bases = new Map([base('1', ph('mfc', '1')), base('2', ph('mfc', '2')), base('3', ph('mfc', '3'))]);
+        const d = decideRows([W('10'), O('11'), r('12'), r('1'), r('2'), r('3')], new Map(), bases, small);
+        expect(d.rows.map((x) => x.id)).toEqual(['11', '12', '1', '2', '3']);
+        expect(d.unresolved.map((u) => u.row.id)).toEqual(['10']);
+      });
+
+      it('at the copy limit, a kept placeholder\'s added copies included', () => {
+        const bases = new Map([base('1', ph('mfc', '1'), 1)]);
+        const d = decideRows([W('7', { count: 4 }), W('1', { count: 5 }), r('8', { count: 3 }), O('9', { count: 3 }), r('10', { count: 3 })], new Map(), bases, small);
+        // Owned 8 and 10 take 6, Ordered 9 takes 3 (9), Wished 1 would add 4 (13) and Wished 7 would take 4 (13).
+        expect(d.rows.map((x) => x.id)).toEqual(['8', '9', '10']);
+        expect(d.unresolved.map((u) => u.row.id)).toEqual(['7', '1']);
+        expect(d.keepIds).toEqual(['7', '1']);
+      });
+
+      it('a resolved row and an export reason spend nothing and keep their place', () => {
+        const d = decideRows([W('1'), r('2', { reason: 'duplicate_id' }), W('3'), r('4'), r('5')], new Map([['3', REAL]]), new Map(), { ...small, newPerImport: 2 });
+        expect(d.rows.map((x) => [x.id, x.head])).toEqual([
+          ['3', REAL],
+          ['4', ph('mfc', '4')],
+          ['5', ph('mfc', '5')],
+        ]);
+        expect(d.unresolved.map((u) => [u.row.id, u.reason])).toEqual([
+          ['1', 'no_product'],
+          ['2', 'duplicate_id'],
+        ]);
+        expect(d.spineResolved).toBe(1);
+      });
     });
 
     it('stops at the new-placeholder limit; the rest stay unresolved no_product, undemanded', () => {
