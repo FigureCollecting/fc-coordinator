@@ -383,22 +383,24 @@ describe('CHAL1 B1: the top-up keeps 1df1785\'s window for any mix of classes', 
     await db.admin.query('DELETE FROM import_row_base WHERE user_id = $1', [m]);
   }, 120_000);
 
-  for (const [quota, seed] of [
-    [2_000, 11],
-    [2_000, 12],
-    [500, 13],
+  // Under 5,000 rows here (the coverage gate's child runs this file); the 8,000-row worst case at a
+  // quota of 1,000 is in placeholder-budget.test.ts.
+  for (const [quota, seed, share] of [
+    [2_000, 11, 0.25],
+    [2_000, 12, 0.9],
+    [500, 13, 0.25],
+    [500, 14, 0.9],
   ] as const) {
-    it(`any mix (seed ${seed}, quota ${quota}): 6,000 bases of random class, 25 % unknown, all queued within the bound in demand-topup.ts`, async () => {
+    it(`any mix (seed ${seed}, quota ${quota}): 4,500 bases of random class, ${share * 100} % unknown, all queued within the bound in demand-topup.ts`, async () => {
       const next = rng(seed);
       const kinds = ['owned', 'ordered', 'wished'] as const;
       const base = 9_100_000 + seed * 10_000;
-      const list = Array.from({ length: 6_000 }, (_, p) => ({ id: String(base + p), kind: kinds[Math.floor(next() * 3)]! }));
-      const targets = list.filter(() => next() < 0.25).map((x) => x.id);
+      const list = Array.from({ length: 4_500 }, (_, p) => ({ id: String(base + p), kind: kinds[Math.floor(next() * 3)]! }));
+      const targets = list.filter(() => next() < share).map((x) => x.id);
       for (const t of targets) unknown.add(t);
       const m = await seedMember(list);
-      // C = max(2,000, quota) = 2,000 here: 3 windows. THE BOUND: Q >= C: ceil(n / C); Q < C: ceil(U / Q) + ceil(n / C).
-      const windows = Math.ceil(6_000 / 2_000);
-      const bound = quota >= 2_000 ? windows : Math.ceil(targets.length / quota) + windows;
+      // C = max(2,000, quota) = 2,000 here: 3 windows, the last a part one. THE BOUND: ceil(C / Q) * ceil(n / C).
+      const bound = Math.ceil(2_000 / quota) * Math.ceil(4_500 / 2_000);
       const took = await daysUntilQueued(targets, '2027-03-01', bound, quota);
       await db.admin.query('DELETE FROM import_row_base WHERE user_id = $1', [m]);
       expect(took, `${targets.length} unknown ids, bound ${bound} days`).toBeGreaterThan(0);

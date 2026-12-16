@@ -11,32 +11,35 @@
 //     the end of the next sweep; one skipped (below) is tried again by the next sweep.
 //   - Per member: the day's candidates are the first C of their placeholder row bases whose id is not
 //     in mfc_demand in any state, in THE WINDOW's order (below), exactly as 1df1785 takes them; THEN
-//     those C are ordered Owned, Ordered, Wished (U3-1), window order within a class. The class order
-//     must never come before the LIMIT: ids the spine knows stay candidates for good, so a class-first
-//     read lets known Owned ids fill the C slots every day and the Ordered and Wished ids behind them
-//     are never looked up (CHAL1 B1). Reads ROW BASES only, never facets: a head a client pushed never
-//     creates demand. The spine is asked about them OUTSIDE any transaction (an id it knows is never
-//     asked of MFC again), 500 at a time, stopping once the day's quota is covered.
+//     the starting window's ids among them go first, Owned, Ordered, Wished (U3-1), then the ids past
+//     it, by class; window order within a class. The spine is asked about them in that order, OUTSIDE
+//     any transaction (an id it knows is never asked of MFC again), 500 at a time, stopping once the
+//     day's quota is covered, and what it does not know is cut to the quota in that same order before
+//     recordDemand sorts it by class. Reads ROW BASES only, never facets: a head a client pushed never
+//     creates demand.
+//   - The class order must never pass the window. Sorted before the LIMIT, ids the spine knows (they
+//     stay candidates for good) fill the C slots every day and the Ordered and Wished ids behind them
+//     are never looked up (CHAL1 B1). Sorted, or cut, across the whole C below a quota of C, a later
+//     window's Owned ids pass the starting window's Wished ids day after day and break THE BOUND
+//     (test/import/placeholder-budget.test.ts: 9 days, not 8).
 //   - C = max(TOPUP_LOOKUP_CAP, Q), Q = the daily quota, so a quota above 2,000 can be filled.
 //   - THE WINDOW (an id the spine knows stays a placeholder for good and is never queued, so it must
 //     never hold the ids behind it back): number the member's n placeholder row bases 0..n-1, oldest
 //     import first, then id, queued ones included. The day's scan starts at position
 //     (D mod ceil(n / C)) * C, D = days since 1970-01-01, and runs on through the list cyclically,
 //     skipping queued ids, so it holds every not-yet-queued id of the starting window. Each window of
-//     C positions is a start once every ceil(n / C) days. Each day either queues Q ids or looks up all
-//     C candidates and queues every unknown one among them, the starting window's included.
-//   - THE BOUND, whatever the spine knows and whatever the classes (n <= 20,000, PLACEHOLDER_BUDGET
-//     .perMember; nothing else spending the member's quota; the list unchanged, since an import that
-//     changes n or renumbers rows restarts it and queues its own unknown placeholders itself), with
-//     U = the member's unknown placeholders:
-//       Q >= C (the default 2,000): every unknown id is queued by the day its window starts, so within
-//         ceil(n / C) days: 4 days for 8,000 rows, 10 days for 20,000.
-//       Q < C: within ceil(U / Q) + ceil(n / C) days (at most ceil(U / Q) days queue a full quota; the
-//         next start of a window after them queues all of its unknown ids).
-//   - THE PRICE of window first: an Owned id in a later window waits for its window to start, while
-//     today's Wished ids go first: at most ceil(n / C) days at the default quota (4 days for 8,000 rows,
-//     10 for 20,000). Within a day's window Owned goes first, and recordDemand cuts the quota Wished
-//     first.
+//     C positions is a start once every ceil(n / C) days.
+//   - THE BOUND (1df1785's), whatever the spine knows and whatever the classes: every unknown id is
+//     queued within ceil(C / Q) * ceil(n / C) days. On each day its window starts it is a candidate,
+//     and only its own window's ids (fewer than C) can come before it; a start that does not queue it
+//     queues Q of those, so at most ceil(C / Q) starts. At the default Q = C = 2,000 that is the day
+//     its window starts: within 4 days for 8,000 rows, 10 for 20,000 (at Q = 500: 16 and 40). It
+//     assumes n <= 20,000 (PLACEHOLDER_BUDGET.perMember), the spine answering, nothing else spending
+//     the member's quota, and the list unchanged (an import that changes n or renumbers rows restarts
+//     it, and queues its own unknown placeholders itself).
+//   - THE PRICE of window first: an Owned id in a later window waits for its own window's start, while
+//     the starting window's Wished ids go first. It waits at most THE BOUND: at the default quota 4
+//     days for 8,000 rows and 10 for 20,000 (ceil(C / Q) times that below a quota of C).
 //   - Then ONE short transaction under the member's lock, as an import takes it (lock_timeout bounded):
 //     recordDemand re-reads the day's quota, adds what is left, and writes the day's quota row even
 //     at 0, so a member is looked at once a day.
@@ -119,7 +122,7 @@ const DUE = `SELECT u.id FROM app_user u
     AND NOT EXISTS (SELECT 1 FROM import_demand_quota q WHERE q.user_id = u.id AND q.day = ${DAY})
     AND u.id > $5::uuid
   ORDER BY u.id LIMIT $4`;
-/** The day's scan: the first C in THE WINDOW's order (w), then those C by class (head of this file). $4 = C, $5 = the day (null = the database's). */
+/** The day's scan: the first C in THE WINDOW's order (w), then the starting window's by class, then the rest by class (head of this file). $4 = C, $5 = the day (null = the database's). */
 const CANDIDATES = `WITH b AS (
     SELECT b.mfc_id, b.head_id::text AS head, b.kind,
            row_number() OVER (ORDER BY b.import_number, b.mfc_id) - 1 AS pos, count(*) OVER () AS n
@@ -130,7 +133,7 @@ const CANDIDATES = `WITH b AS (
       FROM b WHERE NOT EXISTS (SELECT 1 FROM mfc_demand d WHERE d.mfc_id = b.mfc_id)
      ORDER BY r LIMIT $4)
   SELECT w.mfc_id, w.head, w.kind FROM w
-  ORDER BY CASE w.kind WHEN 'owned' THEN 0 WHEN 'ordered' THEN 1 ELSE 2 END, w.r`;
+  ORDER BY w.r >= $4, CASE w.kind WHEN 'owned' THEN 0 WHEN 'ordered' THEN 1 ELSE 2 END, w.r`;
 const LEFT = `SELECT released FROM import_demand_quota WHERE user_id = $2 AND day = ${DAY}`;
 
 /** The sweep's one log line: counts only, at warn when a member was skipped. */
@@ -164,7 +167,9 @@ async function topUpMember(deps: TopupDeps, client: SqlClient, userId: string, d
     counts.added += await transaction(deps.db, async (tx) => {
       await boundLockWaits(tx, deps.lockTimeoutMs ?? LOCK_TIMEOUT_MS);
       await lockUser(tx, userId);
-      return recordDemand(tx, userId, ask, quota, day, true);
+      // Cut to what is left in THIS order, before recordDemand's class sort can put a later
+      // window's Owned id ahead of the starting window's Wished one (head of this file).
+      return recordDemand(tx, userId, ask.slice(0, Math.max(0, left)), quota, day, true);
     });
   } catch {
     // The spine unavailable, or the member's lock held past the timeout: nothing was written.
