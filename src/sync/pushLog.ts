@@ -29,6 +29,7 @@
 import { Code, ConnectError } from '@connectrpc/connect';
 import { codeToString } from '@connectrpc/connect/protocol-connect';
 import { PUSH_REJECT_REASONS, PushOutcome, isTraceId, type PushResponse, type SyncEvent } from '@figurecollecting/fc-api-contract';
+import { errorCause } from '../platform/errorCause.js';
 
 /** The msg of the line each Push writes: `jq 'select(.msg == "sync.push")'`. */
 export const PUSH_LINE = 'sync.push';
@@ -57,6 +58,8 @@ export const SYNC_LOG_FIELDS: ReadonlySet<string> = new Set([
   ...Object.values(OUTCOME_FIELDS),
   'reasons',
   'code',
+  'error',
+  'sqlstate',
   'age_basis',
   'ages',
   'oldest_age',
@@ -184,12 +187,13 @@ export function pushLine(response: PushResponse, replay: boolean, arrival?: Arri
 
 /**
  * The line of a Push that failed: the Connect code the client was answered (Connect answers any
- * error that is not a ConnectError INTERNAL) and how many events it carried. Never the message: a
+ * error that is not a ConnectError INTERNAL) and how many events it carried; for such an error, its
+ * name and SQLSTATE or Node code (COORD-500-CAUSE, ../platform/errorCause.ts). Never the message: a
  * database error's text can quote a value.
  */
 export function pushErrorLine(err: unknown, events: number): Record<string, unknown> {
-  const code = err instanceof ConnectError ? err.code : Code.Internal;
-  return allowListed({ outcome: 'error', code: codeToString(code), events });
+  if (err instanceof ConnectError) return allowListed({ outcome: 'error', code: codeToString(err.code), events });
+  return allowListed({ outcome: 'error', code: codeToString(Code.Internal), events, ...errorCause(err) });
 }
 
 /** The most distinct origin_trace values one line lists; origin_trace_more counts the rest. */

@@ -48,6 +48,7 @@
 //   - Stopping (SIGTERM): no member is started after it; one in its transaction finishes.
 //   - Logs ONE line of counts. Never an id, a member or a title.
 import type { SpineCatalog } from '../connect/catalog.js';
+import { errorCause } from '../platform/errorCause.js';
 import { boundLockWaits, lockUser, transaction, type SqlClient, type SyncPool } from '../sync/store.js';
 import { DEFAULT_DEMAND_DAILY_QUOTA, recordDemand, type DemandAsk } from './demand.js';
 import { DISPATCH_LOCK_KEY } from './demand-dispatch.js';
@@ -171,8 +172,10 @@ async function topUpMember(deps: TopupDeps, client: SqlClient, userId: string, d
       // window's Owned id ahead of the starting window's Wished one (head of this file).
       return recordDemand(tx, userId, ask.slice(0, Math.max(0, left)), quota, day, true);
     });
-  } catch {
-    // The spine unavailable, or the member's lock held past the timeout: nothing was written.
+  } catch (err) {
+    // The spine unavailable, the member's lock held past the timeout, or a fault: nothing was written.
+    // The first skip of a sweep says why, by name and SQLSTATE only, never the member (COORD-500-CAUSE).
+    if (counts.skipped === 0) deps.log.warn({ event: 'demand.topup.skipped', ...errorCause(err) }, 'demand top-up skipped a member');
     counts.skipped += 1;
   }
 }
@@ -226,8 +229,8 @@ export function startDemandTopup(deps: TopupDeps & { everyMs: number }): Topup {
     running = sweepDemand({ ...deps, stopping: () => stopping })
       .then(() => undefined)
       .catch((err: unknown) => {
-        // `sqlstate`, not `code`: the service logger redacts a key named code (./demand-dispatch.ts).
-        deps.log.error({ event: 'demand.topup.failed', error: (err as Error).name, sqlstate: (err as { code?: unknown }).code }, 'demand top-up sweep failed');
+        // By name and SQLSTATE or Node code only (../platform/errorCause.ts).
+        deps.log.error({ event: 'demand.topup.failed', ...errorCause(err) }, 'demand top-up sweep failed');
       })
       .finally(() => {
         running = null;

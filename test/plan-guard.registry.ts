@@ -30,6 +30,11 @@ export const REGISTRY: GuardEntry[] = [
   // ── sync (src/sync/store.ts) ────────────────────────────────────────────────────────────────
   read('store.readFacet', /^SELECT facet_key, version, op, payload FROM facet_state WHERE user_id = \$1 AND facet_key = \$2( FOR UPDATE)?$/),
   write('store.applyEvent', /^WITH fed AS \( INSERT INTO feed_event \(user_id, facet_key, version, op, payload, opens_txn\) VALUES/),
+  // applyEvents (U3-2), the import's set-based writes: the batch's keys by primary key, then its seqs
+  // drawn from the sequence (no table), then each chunk's events and final states in one statement.
+  read('store.applyEvents.stored', /^SELECT facet_key, version FROM facet_state WHERE user_id = \$1 AND facet_key = ANY\(\$2::text\[\]\) FOR UPDATE$/),
+  read('store.applyEvents.seqs', /^SELECT nextval\('feed_event_seq'\)::text AS seq FROM generate_series\(1, \$1::integer\)$/),
+  write('store.applyEvents.write', /^WITH e AS \( SELECT \* FROM unnest\(\$2::bigint\[\], \$3::text\[\], \$4::text\[\], \$5::text\[\], \$6::text\[\], \$7::boolean\[\], \$8::boolean\[\]\) AS e\(seq, facet_key, version, op, payload, opens_txn, final\) \), fed AS \( INSERT INTO feed_event /),
   // RETENTION (0010): the replaced event's seq, then the erase, two primary-key probes inside the function
   // (test/sync/account-prefs.test.ts explains its UPDATE after 12,000 events); the call itself has no plan to judge.
   read('store.replacedSeq', /^SELECT seq FROM facet_state WHERE user_id = \$1 AND facet_key = \$2$/),

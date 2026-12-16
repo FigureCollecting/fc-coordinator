@@ -35,10 +35,12 @@ import {
 } from '@figurecollecting/fc-api-contract';
 import type { SpineCatalog } from '../connect/catalog.js';
 import { kCallerDevice, kCallerSubject } from '../connect/identity.js';
+import { errorCause } from '../platform/errorCause.js';
 import {
   FeedTransaction,
   LOCK_NOT_AVAILABLE,
   applyEvent,
+  applyEvents,
   boundLockWaits,
   feedHead,
   lockUser,
@@ -76,7 +78,11 @@ export interface ImportRoutesDeps {
   lockTimeoutMs?: number;
   /** NEW MFC ids a member's imports may queue a UTC day (DEMAND_DAILY_QUOTA, ./demand.ts); unset = the default. */
   demandQuota?: number;
+  /** The app's logger: an unexpected failure's cause (../platform/errorCause.ts). Unset = silent. */
+  log?: ImportLog;
 }
+
+export type ImportLog = (level: 'error', fields: Record<string, unknown>, message: string) => void;
 
 const invalid = (message: string): ConnectError => new ConnectError(message, Code.InvalidArgument);
 
@@ -168,9 +174,14 @@ export function createImportRoutes(deps: ImportRoutesDeps): (router: ConnectRout
       const labels = labelWrites(decided.created, state.facets, req.exportDate);
       // A figure value is written above the newest of the figure's heads, so the import's value shows.
       const seen = aliasState(state, alias);
-      for (const w of [...plan.writes, ...labels]) {
-        await applyEvent(tx, userId, { ...w, version: writeVersion(version, seen.facets.get(w.facetKey)?.version) }, feed);
-      }
+      // Set-based (IMPORT-FILL U3-2): the feed and state the per-event applyEvent loop wrote, in a
+      // few statements, so the lock a sibling device's Push waits on is held for about a second.
+      await applyEvents(
+        tx,
+        userId,
+        [...plan.writes, ...labels].map((w) => ({ ...w, version: writeVersion(version, seen.facets.get(w.facetKey)?.version) })),
+        feed,
+      );
       // Each figure as the import found it: a late edit is replayed against it (./replay.ts). Each other
       // head of an aliased figure the import decided gets a frame row naming the figure, so an edit made
       // under it is late on that figure too.
@@ -247,7 +258,19 @@ export function createImportRoutes(deps: ImportRoutesDeps): (router: ConnectRout
     }
   };
 
+  const guarded = async (req: ImportMfcExportRequest, ctx: HandlerContext): Promise<ImportMfcExportResponse> => {
+    try {
+      return await importMfcExport(req, ctx);
+    } catch (err) {
+      // A ConnectError is an answer the caller is told. Anything else is a fault it sees only as
+      // Connect's "internal error": the line says what failed, by name and SQLSTATE, and never a
+      // value, an id or SQL (COORD-500-CAUSE).
+      if (!(err instanceof ConnectError)) deps.log?.('error', { event: 'import.failed', ...errorCause(err) }, 'import failed');
+      throw err;
+    }
+  };
+
   return (router: ConnectRouter) => {
-    router.service(ImportService, { importMfcExport });
+    router.service(ImportService, { importMfcExport: guarded });
   };
 }
