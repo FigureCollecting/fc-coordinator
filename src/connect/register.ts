@@ -166,6 +166,10 @@ export function registerConnect(app: FastifyInstance, options: ConnectOptions): 
           displayLog: (level, event, message) => app.log[level](event, message),
           // A versioned GetProductImages call's counts (LIST VERSIONS): never a head id or a version.
           listLog: (event, message) => app.log.info(event, message),
+          // A failed known-ids write: counts and cause only (../import/known.ts).
+          knownLog: (fields, message) => app.log.warn(fields, message),
+          // Where the import serves placeholders, GetProducts records what it maps them to (INV-K).
+          ...(options.import !== undefined ? { known: options.import.db } : {}),
           ...options.catalog,
         });
   // An import's unexpected failure is logged by its cause on the app's logger (COORD-500-CAUSE).

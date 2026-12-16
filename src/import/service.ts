@@ -51,6 +51,7 @@ import {
 } from '../sync/store.js';
 import { aliasOf, aliasState, heldPlaceholders } from './alias.js';
 import { DEFAULT_DEMAND_DAILY_QUOTA, recordDemand } from './demand.js';
+import { recordKnown } from './known.js';
 import { importOccId } from './occ.js';
 import { decideRows, isPlaceholderOf, labelWrites } from './placeholder.js';
 import { CHANGE_ITEM_PREFIX, FIGURE_ITEM_PREFIX, planImport } from './plan.js';
@@ -133,6 +134,9 @@ export function createImportRoutes(deps: ImportRoutesDeps): (router: ConnectRout
     const listed = new Set(asked);
     const dropped = (await placeholderBases(deps.db, userId)).filter((b) => !listed.has(b.id) && isPlaceholderOf(b.head, b.id)).map((b) => b.id);
     const heads = await resolveMfcIds(deps.spineRead, [...asked, ...dropped], now().toISOString());
+    // What the spine resolved, for the member's placeholder row bases (INV-K, ./known.ts): in a statement
+    // of its own, BEFORE the import's transaction, whose xid would join the rows to the member.
+    await recordKnown(deps.db, userId, heads);
 
     const write = async (tx: Parameters<Parameters<typeof transaction>[1]>[0]): Promise<ImportMfcExportResponse> => {
       await boundLockWaits(tx, lockTimeoutMs);

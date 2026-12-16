@@ -1,0 +1,326 @@
+// IMPORT-FILL U3-4: KNOWN IDS (migrations/0013_mfc_known.sql). The coordinator records each MFC id N
+// it has seen the spine resolve to a real head R, for a member who holds ph(N), BEFORE any device can
+// hold card R for ph(N) (INV-K). Push then maps a late edit under R to ph(N) with no spine call, an
+// answer is decided with no spine when the spine is down (CHAL2 S-a) and with one batched lookup when
+// it is up (CHAL2 S-b), and the daily top-up stops looking up ids it already knows. Through the real
+// app on a real migrated Postgres, against a fake SpineRead. Never prod.
+import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { create } from '@bufbuild/protobuf';
+import { Code, ConnectError } from '@connectrpc/connect';
+import { PushOutcome, SyncOp, canonicalVersion, type SyncEvent } from '@figurecollecting/fc-api-contract';
+import { GetProductsResponseSchema } from '@figurecollecting/ingest-contract/read';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { ph } from '../../src/import/placeholder.js';
+import { SpineReadClient } from '../../src/spine/spineReadClient.js';
+import type { SqlClient } from '../../src/sync/store.js';
+import { startFakeSpineRead, type FakeSpineRead } from '../helpers/fakeSpineRead.js';
+import { DISPLAY, ok, startSyncApp, SyncCaller, type SyncApp } from '../helpers/syncClient.js';
+import { startSyncDatabase, type SyncDatabase } from '../helpers/syncDatabase.js';
+import { headFor, mfcCsv, type FixtureRow } from './fixture.js';
+
+const require = createRequire(import.meta.url);
+const KEY = new Uint8Array(
+  Buffer.from(
+    (JSON.parse(readFileSync(require.resolve('@figurecollecting/fc-api-contract/golden/key-vectors.json'), 'utf8')) as { mfcImportOccTestKey: { hex: string } })
+      .mfcImportOccTestKey.hex,
+    'hex',
+  ),
+);
+
+let db: SyncDatabase;
+let spine: FakeSpineRead;
+let h: SyncApp;
+/** The ids the fake spine resolves, to their heads; every other id is a miss. */
+const known = new Map<string, string>();
+/** The fake spine fails every call while set; it counts every call and every MFC ref. */
+let down = false;
+let calls = 0;
+const refsAsked: string[] = [];
+/** GetProducts' known-ids writes go through here: counted, and failed while `failKnown`. */
+let knownQueries = 0;
+let failKnown = false;
+const knownDb: SqlClient = {
+  query: async <R>(text: string, values?: readonly unknown[]) => {
+    knownQueries += 1;
+    if (failKnown) throw Object.assign(new Error('permission denied for table mfc_known'), { code: '42501' });
+    return db.app.query(text, values as unknown[]) as unknown as Promise<{ rows: R[] }>;
+  },
+};
+
+beforeAll(async () => {
+  db = await startSyncDatabase();
+  spine = await startFakeSpineRead({
+    keys: new Map(),
+    respondProducts: ({ request }) => {
+      calls += 1;
+      if (down) throw new ConnectError('down', Code.Unavailable);
+      const ids = request.refs.flatMap((r) => (r.ref.case === 'sourceItem' ? [r.ref.value.nativeId] : []));
+      if (request.pageToken === '') refsAsked.push(...ids);
+      const byHead = new Map<string, object[]>();
+      for (const r of request.refs) {
+        const head = r.ref.case === 'sourceItem' ? known.get(r.ref.value.nativeId) : r.ref.case === 'productId' && [...known.values()].includes(r.ref.value) ? r.ref.value : undefined;
+        const as = r.ref.case === 'sourceItem' ? { sourceItem: { site: 'mfc', nativeId: r.ref.value.nativeId } } : { productId: r.ref.value };
+        if (head !== undefined) byHead.set(head, [...(byHead.get(head) ?? []), as]);
+      }
+      return create(GetProductsResponseSchema, {
+        productsJson: JSON.stringify({
+          products: [...byHead.keys()].map((head) => ({ productId: head, requestedAs: byHead.get(head)! })),
+          unresolved: ids.filter((i) => !known.has(i)).map((nativeId) => ({ sourceItem: { site: 'mfc', nativeId } })),
+          coverage: {},
+        }),
+        nextPageToken: '',
+      });
+    },
+  });
+  const spineRead = new SpineReadClient(spine.baseUrl);
+  h = await startSyncApp(db.app, undefined, undefined, undefined, {
+    import: { db: db.app, spineRead, occIdKey: KEY },
+    catalog: { spineRead, mediaBaseUrl: null, known: knownDb },
+  });
+}, 240_000);
+
+afterAll(async () => {
+  await h?.close();
+  await spine?.close();
+  await db?.close();
+});
+
+let next = 8_310_000;
+const fresh = () => String((next += 1));
+const row = (id: string, extra: Partial<FixtureRow> = {}): FixtureRow => ({ id, status: 'Owned', count: '1', score: '', wishability: '0', note: '', ...extra });
+let counter = 0;
+const edit = (c: SyncCaller, facetKey: string, body: object, basis: string) => ({
+  facetKey,
+  version: canonicalVersion({ instant: new Date(), counter: (counter += 1), deviceId: c.deviceId }),
+  op: SyncOp.UPSERT,
+  payload: JSON.stringify({ ...body, ...DISPLAY }),
+  basis,
+});
+async function drain(caller: SyncCaller): Promise<{ events: SyncEvent[]; cursor: string }> {
+  const events: SyncEvent[] = [];
+  let cursor = '';
+  for (;;) {
+    const page = ok(await caller.delta({ cursor, limit: 1000 }));
+    events.push(...page.events);
+    cursor = page.nextCursor;
+    if (!page.hasMore) return { events, cursor };
+  }
+}
+const fold = (events: readonly SyncEvent[]) => new Map(events.map((e) => [e.facetKey, e]));
+const payloadOf = <T>(e: SyncEvent | undefined): T | null => (e === undefined || e.op !== SyncOp.UPSERT ? null : (JSON.parse(e.payload) as T));
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const outcomes = (res: Awaited<ReturnType<SyncCaller['push']>>) => (res.ok ? res.message.results.map((r) => PushOutcome[r.outcome]) : `ERR ${res.code}`);
+const phRef = (id: string) => ({ ref: { case: 'headId' as const, value: ph('mfc', id) } });
+const headRef = (head: string) => ({ ref: { case: 'headId' as const, value: head } });
+const mfcRef = (id: string) => ({ ref: { case: 'sourceItem' as const, value: { site: 'mfc', nativeId: id } } });
+const refName = (r: { ref: { case?: string; value?: unknown } }) =>
+  r.ref.case === 'headId' ? `head:${r.ref.value as string}` : `mfc:${(r.ref.value as { nativeId: string }).nativeId}`;
+/** mfc_known rows for these ids, as "id head learned_on=checked_on?". */
+const knownRows = async (...ids: string[]) =>
+  (
+    await db.admin.query<{ r: string }>(
+      `SELECT mfc_id || ' ' || head_id || ' ' || (learned_on = checked_on) AS r FROM mfc_known WHERE mfc_id = ANY($1::text[]) ORDER BY mfc_id`,
+      [ids],
+    )
+  ).rows.map((x) => x.r);
+/** A member holding ph(id) for each of `misses` (unknown to the spine at their import). */
+async function holder(misses: string[], hits: string[] = []): Promise<SyncCaller> {
+  const u = await SyncCaller.enrol(h);
+  for (const id of hits) known.set(id, headFor(id));
+  ok(await u.importMfcExport({ csvText: mfcCsv([...misses, ...hits].map((id) => row(id))), exportDate: '2026-12-01' }));
+  return u;
+}
+
+describe('D6: what mfc_known holds', () => {
+  it('an id, a real head and two dates: no user, no instant, no sequence', async () => {
+    const cols = await db.admin.query<{ c: string }>(
+      `SELECT column_name || ' ' || data_type || ' ' || is_nullable || ' ' || coalesce(column_default, '-') AS c
+         FROM information_schema.columns WHERE table_name = 'mfc_known' ORDER BY ordinal_position`,
+    );
+    expect(cols.rows.map((r) => r.c)).toEqual([
+      'mfc_id text NO -',
+      'head_id uuid NO -',
+      "learned_on date NO ((now() AT TIME ZONE 'UTC'::text))::date",
+      "checked_on date NO ((now() AT TIME ZONE 'UTC'::text))::date",
+    ]);
+    const seqs = await db.admin.query<{ n: string }>(
+      `SELECT count(*) AS n FROM pg_depend d JOIN pg_class s ON s.oid = d.objid AND s.relkind = 'S' WHERE d.refobjid = 'mfc_known'::regclass`,
+    );
+    expect(seqs.rows[0]!.n).toBe('0');
+    const idx = await db.admin.query<{ i: string }>(`SELECT indexdef AS i FROM pg_indexes WHERE tablename = 'mfc_known' ORDER BY indexname`);
+    expect(idx.rows.map((r) => r.i)).toEqual([
+      'CREATE INDEX mfc_known_head_idx ON public.mfc_known USING btree (head_id)',
+      'CREATE UNIQUE INDEX mfc_known_pkey ON public.mfc_known USING btree (mfc_id)',
+    ]);
+  });
+
+  it('the app role reads and writes it; an id off the dispatch shape and a placeholder head are refused', async () => {
+    const R = headFor('9');
+    await db.app.query('INSERT INTO mfc_known (mfc_id, head_id) VALUES ($1, $2)', ['8300000001', R]);
+    expect(await knownRows('8300000001')).toEqual([`8300000001 ${R} true`]);
+    await expect(db.app.query('INSERT INTO mfc_known (mfc_id, head_id) VALUES ($1, $2)', ['0123', R])).rejects.toMatchObject({ code: '23514' });
+    await expect(db.app.query('INSERT INTO mfc_known (mfc_id, head_id) VALUES ($1, $2)', ['8300000002', ph('mfc', '5')])).rejects.toMatchObject({ code: '23514' });
+    await db.app.query('DELETE FROM mfc_known WHERE mfc_id = $1', ['8300000001']);
+  });
+});
+
+describe('D2 INV-K: GetProducts records N -> R before it answers with card R for ph(N)', () => {
+  it('maps ph(N) to R: mfc_known(N, R) is committed before the response (a held key lock holds the answer back)', async () => {
+    const a = fresh();
+    const u = await holder([a]);
+    known.set(a, headFor(a));
+    const blocker = await db.admin.connect();
+    let answered = false;
+    let call: ReturnType<SyncCaller['getProducts']>;
+    try {
+      await blocker.query('BEGIN');
+      await blocker.query('INSERT INTO mfc_known (mfc_id, head_id) VALUES ($1, $2)', [a, headFor('blocker')]);
+      call = u.getProducts({ refs: [phRef(a)] });
+      void call.then(() => (answered = true));
+      await sleep(600);
+      expect(answered).toBe(false);
+    } finally {
+      await blocker.query('ROLLBACK');
+      blocker.release();
+    }
+    const res = ok(await call);
+    expect(res.products.map((p) => [p.headId, p.requestedAs.map(refName)])).toEqual([[headFor(a), [`head:${ph('mfc', a)}`]]]);
+    expect(await knownRows(a)).toEqual([`${a} ${headFor(a)} true`]);
+  });
+
+  it('the write fails: ph(N) is answered unresolved and the rest of the call is answered as the spine said', async () => {
+    const a = fresh();
+    const hit = fresh();
+    const u = await holder([a], [hit]);
+    known.set(a, headFor(a));
+    failKnown = true;
+    let res;
+    try {
+      res = ok(await u.getProducts({ refs: [phRef(a), headRef(headFor(hit))] }));
+    } finally {
+      failKnown = false;
+    }
+    expect(res.products.map((p) => [p.headId, p.requestedAs.map(refName)])).toEqual([[headFor(hit), [`head:${headFor(hit)}`]]]);
+    expect(res.unresolved.map(refName)).toEqual([`head:${ph('mfc', a)}`]);
+    expect(await knownRows(a)).toEqual([]);
+    // The next ask records it and shows the card.
+    expect(ok(await u.getProducts({ refs: [phRef(a)] })).products.map((p) => p.headId)).toEqual([headFor(a)]);
+    expect(await knownRows(a)).toEqual([`${a} ${headFor(a)} true`]);
+  });
+
+  it('a forged ph(M) or (mfc, M) the caller does not hold records nothing; the holder\'s own ask does', async () => {
+    const m = fresh();
+    const owner = await holder([m]);
+    const stranger = await holder([fresh()]);
+    known.set(m, headFor(m));
+    expect(ok(await stranger.getProducts({ refs: [phRef(m), mfcRef(m)] })).products.map((p) => p.headId)).toEqual([headFor(m)]);
+    expect(await knownRows(m)).toEqual([]);
+    ok(await owner.getProducts({ refs: [mfcRef(m)] }));
+    expect(await knownRows(m)).toEqual([`${m} ${headFor(m)} true`]);
+  });
+
+  it('no placeholder ref, or one with no card: no query; a repeat the same day writes no row version', async () => {
+    const a = fresh();
+    const miss = fresh();
+    const hit = fresh();
+    const u = await holder([a, miss], [hit]);
+    known.set(a, headFor(a));
+    const before = knownQueries;
+    ok(await u.getProducts({ refs: [headRef(headFor(hit))] }));
+    ok(await u.getProducts({ refs: [phRef(miss), mfcRef(miss)] }));
+    expect(knownQueries - before).toBe(0);
+    ok(await u.getProducts({ refs: [phRef(a)] }));
+    expect(knownQueries - before).toBe(1);
+    const xmin = async () => (await db.admin.query<{ x: string }>('SELECT xmin::text AS x FROM mfc_known WHERE mfc_id = $1', [a])).rows[0]!.x;
+    const first = await xmin();
+    ok(await u.getProducts({ refs: [phRef(a), mfcRef(a)] }));
+    expect(knownQueries - before).toBe(2);
+    expect(await xmin()).toBe(first);
+  });
+
+  it('the spine moves N to another head: the next ask moves head_id, learned_on stays', async () => {
+    const a = fresh();
+    const u = await holder([a]);
+    known.set(a, headFor(a));
+    ok(await u.getProducts({ refs: [phRef(a)] }));
+    await db.admin.query("UPDATE mfc_known SET learned_on = learned_on - 3, checked_on = checked_on - 3 WHERE mfc_id = $1", [a]);
+    known.set(a, headFor(`${a}-merged`));
+    ok(await u.getProducts({ refs: [phRef(a)] }));
+    const r = await db.admin.query<{ r: string }>("SELECT head_id || ' ' || (checked_on - learned_on) AS r FROM mfc_known WHERE mfc_id = $1", [a]);
+    expect(r.rows[0]!.r).toBe(`${headFor(`${a}-merged`)} 3`);
+  });
+});
+
+describe('D3: the import records what it resolves, for the member\'s own placeholders only', () => {
+  it('a kept placeholder and a dropped one the spine now knows are recorded; a real row base is not', async () => {
+    const a = fresh();
+    const d = fresh();
+    const hit = fresh();
+    const u = await holder([a, d], [hit]);
+    expect(await knownRows(a, d, hit)).toEqual([]);
+    known.set(a, headFor(a));
+    known.set(d, headFor(d));
+    await sleep(1_100);
+    // d is dropped from the export: its placeholder base is still looked up, and recorded.
+    ok(await u.importMfcExport({ csvText: mfcCsv([row(a), row(hit)]), exportDate: '2026-12-02' }));
+    expect(await knownRows(a, d, hit)).toEqual([`${a} ${headFor(a)} true`, `${d} ${headFor(d)} true`]);
+  });
+
+  it('a member importing an id the spine already knows holds no placeholder for it: nothing recorded', async () => {
+    const b = fresh();
+    known.set(b, headFor(b));
+    await holder([], [b]);
+    expect(await knownRows(b)).toEqual([]);
+  });
+});
+
+describe('D4 (CHAL2 P1): the spine down, an answer on a placeholder item is decided from what the coordinator knows', () => {
+  it('one Push of [an unrelated note edit, KEEP on the ph item] is APPLIED whole, and the note is written', async () => {
+    const u = await SyncCaller.enrol(h);
+    const a = fresh();
+    const hit = fresh();
+    known.set(hit, headFor(hit));
+    ok(await u.importMfcExport({ csvText: mfcCsv([row(a, { score: '7/10' }), row(hit)]), exportDate: '2026-12-01' }));
+    const { cursor } = await drain(u);
+    ok(await u.push({ clientId: randomUUID(), events: [edit(u, `uf/${ph('mfc', a)}/score`, { score: 9 }, cursor)] }));
+    await sleep(1_100);
+    const second = ok(await u.importMfcExport({ csvText: mfcCsv([row(a, { score: '8/10' }), row(hit)]), exportDate: '2026-12-02' }));
+    const item = second.review.flatMap((g) => g.items).find((i) => i.facetKey.startsWith('imp/mfc/figure/'))!;
+    expect(item.headId).toBe(ph('mfc', a));
+    const { cursor: c2 } = await drain(u);
+    down = true;
+    let batched;
+    try {
+      batched = await u.push({
+        clientId: randomUUID(),
+        events: [edit(u, `uf/${headFor(hit)}/note`, { note: 'unrelated' }, c2), edit(u, `res/mfc/${item.headId}`, { item: 'figure', rev: item.rev, choice: 'keep' }, c2)],
+      });
+    } finally {
+      down = false;
+    }
+    const all = fold((await drain(u)).events);
+    expect(outcomes(batched)).toEqual(['APPLIED', 'APPLIED']);
+    expect(payloadOf<{ note: string }>(all.get(`uf/${headFor(hit)}/note`))?.note).toBe('unrelated');
+    expect(all.get(`imp/mfc/figure/${ph('mfc', a)}`)?.op).toBe(SyncOp.DELETE);
+  }, 240_000);
+});
+
+describe('D5 (CHAL2 P2): the answers of one Push ask the spine once', () => {
+  it('200 answer keys on placeholder heads the member never had: at most 1 spine call, all STALE', async () => {
+    const u = await SyncCaller.enrol(h);
+    const hit = fresh();
+    known.set(hit, headFor(hit));
+    ok(await u.importMfcExport({ csvText: mfcCsv([row(hit)]), exportDate: '2026-12-01' }));
+    const { cursor } = await drain(u);
+    const before = calls;
+    const res = await u.push({
+      clientId: randomUUID(),
+      events: Array.from({ length: 200 }, (_, i) => edit(u, `res/mfc/${ph('mfc', String(70_000_000 + i))}`, { item: 'figure', rev: 'x', choice: 'keep' }, cursor)),
+    });
+    expect(calls - before).toBeLessThanOrEqual(1);
+    expect([...new Set(outcomes(res))]).toEqual(['STALE']);
+    expect(refsAsked.length).toBeGreaterThan(0);
+  }, 240_000);
+});
