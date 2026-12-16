@@ -270,6 +270,34 @@ describe('A6: a placeholder MFC dropped, re-listed after the spine learned N (B1
     expect.soft(P.fig, 'copies and score shown').toEqual(T.fig);
   }, 240_000);
 
+  it('re-listed after the learn, then dropped by MFC again: its copies are decided with R, as the twin (no lookup: the base names R)', async () => {
+    const run = async (twin: boolean) => {
+      const u = await SyncCaller.enrol(h);
+      const b = fresh();
+      const hit = fresh();
+      known.set(hit, headFor(hit));
+      if (twin) known.set(b, headFor(b));
+      ok(await u.importMfcExport({ csvText: mfcCsv([row(b, { count: '2', note: 'x' }), row(hit)]), exportDate: '2026-12-01' }));
+      await sleep(1_100);
+      ok(await u.importMfcExport({ csvText: mfcCsv([row(hit)]), exportDate: '2026-12-02' }));
+      known.set(b, headFor(b));
+      await sleep(1_100);
+      const relisted = ok(await u.importMfcExport({ csvText: mfcCsv([row(b, { count: '2', note: 'x' }), row(hit)]), exportDate: '2026-12-03' }));
+      const { cursor } = await drain(u);
+      const occ = randomUUID();
+      ok(await u.push({ clientId: randomUUID(), events: [edit(u, `occ/${occ}/head`, { head_id: headFor(b) }, cursor), edit(u, `occ/${occ}/status`, { status: 'wished' }, cursor)] }));
+      await sleep(1_100);
+      const droppedAgain = ok(await u.importMfcExport({ csvText: mfcCsv([row(hit)]), exportDate: '2026-12-04' }));
+      const all = fold((await drain(u)).events);
+      const items = [headFor(b), ph('mfc', b)].flatMap((hd) => ['figure', 'change'].filter((k) => all.get(`imp/mfc/${k}/${hd}`)?.op === SyncOp.UPSERT).map((k) => k));
+      return { relisted: ic(relisted), droppedAgain: ic(droppedAgain), fig: shown(all, [headFor(b), ph('mfc', b)]), items: items.sort() };
+    };
+    const T = await run(true);
+    const P = await run(false);
+    expect(T.droppedAgain.occurrencesRemoved).toBeGreaterThan(0);
+    expect(P).toEqual(T);
+  }, 240_000);
+
   it('control, no app edit: the dropped placeholder re-listed after the learn, then the same export again: as the twin', async () => {
     const run = async (twin: boolean) => {
       const u = await SyncCaller.enrol(h);
