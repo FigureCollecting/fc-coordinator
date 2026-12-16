@@ -54,6 +54,10 @@ export const REGISTRY: GuardEntry[] = [
   read('importStore.readFigureState.facets', /^SELECT facet_key, version, op, payload FROM facet_state WHERE user_id = \$1 AND facet_key = ANY\(\$2::text\[\]\)$/),
   // figureOccs (C-2): the copies of S by head, by origin, by base.
   read('importStore.figureOccs', /^SELECT split_part\(facet_key, '\/', 2\) AS occ FROM facet_state WHERE user_id = \$1 AND /),
+  // The import's pre-lock read of the member's placeholder bases (index import_row_base_user_head_idx, a uuid range).
+  read('importStore.placeholderBases', /^SELECT mfc_id, head_id::text AS head FROM import_row_base WHERE user_id = \$1 AND head_id BETWEEN \$2::uuid AND \$3::uuid$/),
+  // An aliased figure's heads only (index import_frame_head_idx): the last import that settled each.
+  read('importStore.lastSettled', /^SELECT head_id::text AS head, max\(import_number\) AS n FROM import_frame WHERE user_id = \$1 AND head_id = ANY\(\$2::uuid\[\]\) AND settled/),
   read('importStore.lastImportNumber', /^SELECT coalesce\(max\(import_number\), 0\) AS n FROM import_run WHERE user_id = \$1$/),
   write('importStore.recordRun', /^INSERT INTO import_run \(user_id, import_number, export_date, version, marker_seq\) VALUES/),
   write('importStore.recordFrames', /^INSERT INTO import_frame \(user_id, import_number, head_id, settled, before\) SELECT/),
@@ -115,11 +119,15 @@ export const REGISTRY: GuardEntry[] = [
   write('holds.recordRevision', /^INSERT INTO import_revision /),
   read('holds.moveBases.rows', /^SELECT mfc_id, head_id, kind, count, fields FROM import_row_base WHERE user_id = \$1 AND \(head_id = \$2 OR mfc_id = ANY\(\$3::text\[\]\)\)$/),
   read('holds.moveBases.copies', /^SELECT occ_id FROM import_copy_base WHERE user_id = \$1 AND occ_id = ANY\(\$2::uuid\[\]\)$/),
-  read('holds.moveBases.kept', /^SELECT occ_id FROM import_kept_copy WHERE user_id = \$1 AND head_id = \$2$/),
+  read('holds.moveBases.kept', /^SELECT occ_id FROM import_kept_copy WHERE user_id = \$1 AND head_id = ANY\(\$2::uuid\[\]\)$/),
 
   // ── answers (src/import/answers.ts) ─────────────────────────────────────────────────────────
   read('answers.itemSide', /^SELECT side FROM import_figure_item WHERE user_id = \$1 AND head_id = \$2$/),
   read('answers.keptOf', /^SELECT occ_id, head_id, kind FROM import_kept_copy WHERE user_id = \$1 AND occ_id = ANY\(\$2::uuid\[\]\)$/),
   // C-3: the row bases of S, per answer.
+  // The figure's latest frame (index import_frame_head_idx): the heads its import decided as one figure.
+  read('answers.lastFrame', /^SELECT before FROM import_frame WHERE user_id = \$1 AND head_id = \$2 ORDER BY import_number DESC LIMIT 1$/),
+  // Before the Push's lock: which of a figure's placeholder heads the member holds a copy (occ_head index) or a figure value under.
+  read('answers.heldOf', /^SELECT occ_head AS head FROM facet_state WHERE user_id = \$1 AND occ_head = ANY\(\$2::text\[\]\) UNION SELECT split_part/),
   read('answers.rowsOf', /^SELECT mfc_id FROM import_row_base WHERE user_id = \$1 AND head_id = \$2$/),
 ];

@@ -22,7 +22,9 @@
 //     500 unknown ids ahead of it in that window took the day. So with n <= 20,000
 //     (PLACEHOLDER_BUDGET.perMember) and nothing else spending the member's quota, every unknown id is
 //     queued within 4 * ceil(n / 2,000) <= 40 days of the member's last import, whatever the spine
-//     knows; a list of at most C placeholders is always scanned oldest import first.
+//     knows; a list of at most C placeholders is always scanned oldest import first. The bound assumes
+//     the list does not change in that time (no import in between): an import that changes n or
+//     renumbers rows restarts it, and queues its own unknown placeholders itself.
 //   - Then ONE short transaction under the member's lock, as an import takes it (lock_timeout bounded):
 //     recordDemand re-reads the day's quota, adds what is left, and writes the day's quota row even
 //     at 0, so a member is looked at once a day.
@@ -34,7 +36,7 @@ import type { SpineCatalog } from '../connect/catalog.js';
 import { boundLockWaits, lockUser, transaction, type SqlClient, type SyncPool } from '../sync/store.js';
 import { DEMAND_DAILY_QUOTA, recordDemand } from './demand.js';
 import { DISPATCH_LOCK_KEY } from './demand-dispatch.js';
-import { isPlaceholderOf } from './placeholder.js';
+import { PH_HIGH, PH_LOW, isPlaceholderOf } from './placeholder.js';
 import { resolveMfcIds } from './resolve.js';
 
 export const DEFAULT_TOPUP_EVERY_MS = 3_600_000;
@@ -48,9 +50,6 @@ export const TOPUP_LOOKUP_CAP = 2_000;
 export const TOPUP_LOCK_KEY = (BigInt(DISPATCH_LOCK_KEY) + 1n).toString();
 const LOCK_TIMEOUT_MS = 5_000;
 
-/** Every placeholder head lies in this uuid range (uuid order is byte order); unph is the exact test. */
-const PH_LOW = 'fc1d0001-0000-8000-8000-000000000000';
-const PH_HIGH = 'fc1d0001-ffff-8fff-8fff-00000000ffff';
 const DAY = "coalesce($1::date, (now() AT TIME ZONE 'UTC')::date)";
 /** Below every member id: the first batch's keyset. */
 const FIRST_MEMBER = '00000000-0000-0000-0000-000000000000';

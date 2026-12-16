@@ -152,6 +152,7 @@ import {
   type SearchProductsResponse,
 } from '@figurecollecting/fc-api-contract';
 import { entitlementHeaderFor as defaultEntitlementHeaderFor } from '../entitlements/index.js';
+import { unph } from '../import/placeholder.js';
 import type { SpinePage, SpineProductRef } from '../spine/spineReadClient.js';
 import { kCallerSubject } from './identity.js';
 
@@ -1010,17 +1011,63 @@ function boundBatch(size: number, what: string): void {
 
 const blank = (value: string): boolean => value.trim() === '';
 
-/** coordinator.v1 refs -> read.v1 refs, or INVALID_ARGUMENT for any ref that names nothing. */
+/**
+ * coordinator.v1 refs -> read.v1 refs, or INVALID_ARGUMENT for any ref that names nothing. A
+ * placeholder head ph(N) (src/import/placeholder.ts) is the MFC item N: it goes as source_item
+ * (mfc, N) in its own position, so the spine's token stays bound to a list the client's determines.
+ */
 function spineRefs(refs: readonly ProductRef[]): SpineProductRef[] {
   boundBatch(refs.length, 'refs');
   return refs.map((r) => {
     const ref = r.ref;
-    if (ref.case === 'headId' && !blank(ref.value)) return { productId: ref.value };
+    if (ref.case === 'headId' && !blank(ref.value)) {
+      const nativeId = unph(ref.value);
+      return nativeId === null ? { productId: ref.value } : { sourceItem: { site: PLACEHOLDER_SITE, nativeId } };
+    }
     if (ref.case === 'gtin14' && !blank(ref.value)) return { gtin14: ref.value };
     if (ref.case === 'sourceItem' && !blank(ref.value.site) && !blank(ref.value.nativeId)) {
       return { sourceItem: { site: ref.value.site, nativeId: ref.value.nativeId } };
     }
     throw invalid('each ref must set exactly one of head_id, gtin14 or source_item (site and native_id), non-blank');
+  });
+}
+
+/** The site a placeholder head's id belongs to: every placeholder is an MFC item today. */
+const PLACEHOLDER_SITE = 'mfc';
+const SEP = '\u001f';
+const spineKey = (r: SpineProductRef): string =>
+  'productId' in r ? `p:${r.productId}` : 'gtin14' in r ? `g:${r.gtin14}` : `s:${r.sourceItem.site}${SEP}${r.sourceItem.nativeId}`;
+const clientKey = (r: ProductRef): string =>
+  r.ref.case === 'headId' ? `p:${r.ref.value}` : r.ref.case === 'gtin14' ? `g:${r.ref.value}` : `s:${r.ref.value!.site}${SEP}${r.ref.value!.nativeId}`;
+const copyRef = (r: ProductRef): ProductRef => create(ProductRefSchema, { ref: r.ref });
+
+/**
+ * The spine names each ref as it was sent to it; the client sees each as IT sent it. A placeholder
+ * went as (mfc, N), so a card's requested_as names it ph(N) again (with the client's (mfc, N) ref
+ * too when it sent both, in request order), and so does each `unresolved` entry, one per ref sent,
+ * in order. A batch with no placeholder is left exactly as the spine answered.
+ */
+function asTheClientAsked(asked: readonly ProductRef[], sent: readonly SpineProductRef[], read: { products: ProductCard[]; unresolved: ProductRef[] }): void {
+  const byKey = new Map<string, ProductRef[]>();
+  const aliased = new Set<string>();
+  sent.forEach((s, i) => {
+    const k = spineKey(s);
+    byKey.set(k, [...(byKey.get(k) ?? []), asked[i]!]);
+    if (asked[i]!.ref.case === 'headId' && 'sourceItem' in s) aliased.add(k);
+  });
+  if (aliased.size === 0) return;
+  for (const card of read.products) {
+    card.requestedAs = card.requestedAs.flatMap((r) => {
+      const k = clientKey(r);
+      if (!aliased.has(k)) return [r];
+      const seen = new Set<string>();
+      return byKey.get(k)!.filter((a) => !seen.has(clientKey(a)) && seen.add(clientKey(a))).map(copyRef);
+    });
+  }
+  const queues = new Map([...aliased].map((k) => [k, [...byKey.get(k)!]]));
+  read.unresolved = read.unresolved.map((r) => {
+    const next = queues.get(clientKey(r))?.shift();
+    return next === undefined ? r : copyRef(next);
   });
 }
 
@@ -1176,6 +1223,7 @@ export function createCatalogRoutes(deps: CatalogRoutesDeps): (router: ConnectRo
 
     const read = readProductsPayload(upstream.productsJson);
     if (read === null) throw unreadable('products');
+    asTheClientAsked(request.refs, refs, read);
     return create(GetProductsResponseSchema, { ...read, nextPageToken: upstream.nextPageToken });
   };
 

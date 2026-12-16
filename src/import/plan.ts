@@ -36,6 +36,7 @@ import {
   type Row,
   type Value,
 } from './figure.js';
+import { NO_ALIAS, aliasState, membersOf, type Alias } from './alias.js';
 import type { Field, Kind } from './rows.js';
 import { render, type Listed, type Write } from './writes.js';
 
@@ -66,6 +67,8 @@ export interface KeptCopy {
 export interface ImportState extends FigureState {
   items: ReadonlyMap<string, FigureItem>;
   kept: ReadonlyMap<string, KeptCopy>;
+  /** For heads of an aliased figure: the last import that settled each under its own frame (./alias.ts). */
+  settled?: ReadonlyMap<string, number>;
 }
 
 export interface PlanInput {
@@ -78,6 +81,8 @@ export interface PlanInput {
   /** "YYYY-MM-DD": every write is displayed at its midnight UTC. */
   exportDate: string;
   occId: OccIdOf;
+  /** Heads of a placeholder's figure that the import decides as one (./alias.ts); none by default. */
+  alias?: Alias;
 }
 
 /** An item of the review set or a change entry: its figure, rev and payload. */
@@ -166,7 +171,12 @@ export function keptEnding(st: ImportState, S: string, exp: readonly Row[], fina
 }
 
 export function planImport(input: PlanInput): Plan {
-  const { state: st, importNumber, exportDate, occId } = input;
+  const { importNumber, exportDate, occId } = input;
+  // A placeholder's figure is decided whole, under S (./alias.ts); rows keep their own head when saved.
+  const alias = input.alias ?? NO_ALIAS;
+  const members = membersOf(alias);
+  const canon = (head: string): string => alias.get(head) ?? head;
+  const st = aliasState(input.state, alias);
   const v = new View(st);
   const shown = { edited_at: `${exportDate}T00:00:00Z`, tz: 'UTC' };
   const plan: Plan = {
@@ -189,19 +199,21 @@ export function planImport(input: PlanInput): Plan {
 
   // An id unresolved for its Count or product states nothing new: its row base stands for it.
   const standing = input.keepIds.flatMap((id) => {
-    const base = st.rowBases.get(id);
+    const base = input.state.rowBases.get(id);
     return base === undefined ? [] : [base];
   });
-  const rows = [...input.rows, ...standing];
-  plan.exportRows = [...rows].sort(byId);
-  const rowsOf = group(rows);
+  const own = [...input.rows, ...standing];
+  plan.exportRows = [...own].sort(byId);
+  const original = new Map(own.map((r) => [r.id, r]));
+  const asS = (r: Row): Row => (alias.has(r.head) ? { ...r, head: canon(r.head) } : r);
+  const rowsOf = group(own.map(asS));
   const basesOf = group(st.rowBases.values());
-  const resolvedOf = group(input.rows);
+  const resolvedOf = group(input.rows.map(asS));
   // A row whose base names another head was merged or moved by the spine: both figures wait.
   const moved = new Set<string>();
   for (const r of input.rows) {
-    const base = st.rowBases.get(r.id);
-    if (base !== undefined && base.head !== r.head) moved.add(r.head).add(base.head);
+    const base = input.state.rowBases.get(r.id);
+    if (base !== undefined && base.head !== r.head) moved.add(canon(r.head)).add(canon(base.head));
   }
   const heads = [...new Set([...rowsOf.keys(), ...basesOf.keys()])].sort(bytewise);
 
@@ -210,6 +222,12 @@ export function planImport(input: PlanInput): Plan {
     if (moved.has(S)) {
       plan.beyond.push(S);
       continue;
+    }
+    // An item a head of S's figure had before the alias ends: the figure is decided under S now.
+    for (const m of members.get(S) ?? []) {
+      if (!st.items.has(m)) continue;
+      plan.writes.push({ facetKey: `${FIGURE_ITEM_PREFIX}${m}`, op: 'delete', payload: '' });
+      plan.items.end.push(m);
     }
     const exp = (rowsOf.get(S) ?? []).sort(byId);
     const baseRows = basesOf.get(S) ?? [];
@@ -254,6 +272,10 @@ export function planImport(input: PlanInput): Plan {
       const entry = changeEntry(S, importNumber, out.done, out.undo);
       plan.writes.push({ facetKey: `${CHANGE_ITEM_PREFIX}${S}`, op: 'upsert', payload: entry.payload });
       plan.applied.push(entry);
+      // The figure has one change entry, as S's replaces S's: one a head of it had before the alias goes.
+      for (const m of members.get(S) ?? []) {
+        if (st.facets.get(`${CHANGE_ITEM_PREFIX}${m}`)?.op === 'upsert') plan.writes.push({ facetKey: `${CHANGE_ITEM_PREFIX}${m}`, op: 'delete', payload: '' });
+      }
     }
 
     // Every op writes to S or moves a copy or field base of it; a row that states nothing new has none.
@@ -266,13 +288,14 @@ export function planImport(input: PlanInput): Plan {
       plan.copyBases.set(occ, base);
     }
     for (const [field, value] of effect.fieldBases) plan.fieldBases.push({ head: S, field, value });
-    plan.rowBases.push(...exp.filter((r) => !sameRow(st.rowBases.get(r.id), r)));
+    plan.rowBases.push(...exp.filter((r) => !sameRow(st.rowBases.get(r.id), r)).map((r) => original.get(r.id)!));
     plan.rowBasesGone.push(...lacked.map((r) => r.id));
     plan.keptGone.push(...keptEnding(st, S, exp, finalKinds(v, S, effect), effect.copyBases));
   }
 
   // Pending after the import: the items this import kept or raised, and every other one standing.
-  const decided = new Set(plan.figures);
+  const beyond = new Set(plan.beyond);
+  const decided = new Set(plan.figures.flatMap((S) => (beyond.has(S) ? [S] : [S, ...(members.get(S) ?? [])])));
   const written = new Map(plan.writes.map((w) => [w.facetKey, w.payload]));
   const others = [...st.items.values()].filter((i) => !decided.has(i.head));
   for (const item of others.concat(plan.items.set).sort((a, b) => bytewise(a.head, b.head))) {

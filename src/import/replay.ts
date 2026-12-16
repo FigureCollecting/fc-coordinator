@@ -10,6 +10,7 @@ import { SERVER_DEVICE_ID, compareVersion, parseVersion } from '@figurecollectin
 import type { Facet } from '../sync/store.js';
 import { FIELDS, KINDS, bytewise, stable, View, type CopyBase, type OccIdOf, type Value } from './figure.js';
 import { CHANGE_ITEM_PREFIX, FIGURE_ITEM_PREFIX, planImport, type FigureItem, type ImportState, type KeptCopy, type Plan, type Row } from './plan.js';
+import { NO_ALIAS, aliasState, membersOf, type Alias } from './alias.js';
 import type { Field } from './rows.js';
 
 /** S as it stood just before an import: what a late edit is replayed against (import_frame.before). */
@@ -23,6 +24,13 @@ export interface FrameBefore {
   kept: [string, KeptCopy][];
   /** The copies of S, and every copy whose origin is a row of S (an ordinal is never reused). */
   occs: string[];
+  /** The other heads the import decided as S's figure (./alias.ts); absent when none. */
+  alias?: string[];
+  /**
+   * On the frame row of such another head only: S. The row carries S's frame, so an edit made under
+   * that head (the app writes under a placeholder's card head) is late on S and replayed there.
+   */
+  figure?: string;
 }
 
 /** One import's frame of S. */
@@ -47,19 +55,24 @@ export interface Revision {
   after: Summary;
 }
 
-const groupByHead = (rows: Iterable<Row>): Map<string, Row[]> => {
+const groupByHead = (rows: Iterable<Row>, canon: (head: string) => string): Map<string, Row[]> => {
   const out = new Map<string, Row[]>();
-  for (const r of rows) out.set(r.head, [...(out.get(r.head) ?? []), r]);
+  for (const r of rows) out.set(canon(r.head), [...(out.get(canon(r.head)) ?? []), r]);
   return out;
 };
 
 /** Each figure an import decides, as the state it read had it. */
-export function frameBefores(st: ImportState, figures: readonly string[], rows: readonly Row[]): Map<string, FrameBefore> {
+export function frameBefores(own: ImportState, figures: readonly string[], rows: readonly Row[], alias: Alias = NO_ALIAS): Map<string, FrameBefore> {
+  // Rows, row bases, copy bases and keeps are kept as they are (the replay applies the alias again);
+  // the copies and S's field bases are those of S's whole figure.
+  const st = aliasState(own, alias);
+  const canon = (head: string): string => alias.get(head) ?? head;
+  const members = membersOf(alias);
   const v = new View(st);
   const byOrigin = new Map<string, string[]>();
   for (const [occ, c] of v.copies) if (c.origin !== null) byOrigin.set(c.origin.id, [...(byOrigin.get(c.origin.id) ?? []), occ]);
-  const rowsOf = groupByHead(rows);
-  const basesOf = groupByHead(st.rowBases.values());
+  const rowsOf = groupByHead(rows, canon);
+  const basesOf = groupByHead(own.rowBases.values(), canon);
   const out = new Map<string, FrameBefore>();
   for (const S of figures) {
     const exp = rowsOf.get(S) ?? [];
@@ -70,13 +83,14 @@ export function frameBefores(st: ImportState, figures: readonly string[], rows: 
       rows: exp,
       rowBases,
       copyBases: occs.flatMap((occ): [string, CopyBase][] => {
-        const base = st.copyBases.get(occ);
+        const base = own.copyBases.get(occ);
         return base === undefined ? [] : [[occ, base]];
       }),
       fieldBases: [...(st.fieldBases.get(S) ?? new Map<Field, Value | null>())],
       item: st.items.get(S) ?? null,
-      kept: [...st.kept].filter(([, k]) => k.head === S),
+      kept: [...own.kept].filter(([, k]) => canon(k.head) === S),
       occs,
+      ...(members.has(S) ? { alias: members.get(S)! } : {}),
     });
   }
   return out;
@@ -127,6 +141,7 @@ export function decideAgain(frame: Frame, S: string, pre: ReadonlyMap<string, Fa
     importNumber: frame.importNumber,
     exportDate: frame.exportDate,
     occId,
+    alias: new Map((b.alias ?? []).map((m) => [m, S])),
   });
 }
 
@@ -154,10 +169,10 @@ export function sameDecision(a: Plan, b: Plan): boolean {
 
 const COPY_FACETS = ['head', 'status', 'origin', 'collection'] as const;
 
-/** The facets of S a decision reads or writes: its copies', its figure values and its items. */
-export const figureKeys = (S: string, occs: Iterable<string>): string[] => [
+/** The facets of S a decision reads or writes: its copies', its figure values (on every head of its figure) and its items. */
+export const figureKeys = (S: string, occs: Iterable<string>, alias: readonly string[] = []): string[] => [
   ...[...occs].flatMap((occ) => COPY_FACETS.map((f) => `occ/${occ}/${f}`)),
-  ...FIELDS.map((f) => `uf/${S}/${f}`),
+  ...[S, ...alias].flatMap((hd) => FIELDS.map((f) => `uf/${hd}/${f}`)),
   `${FIGURE_ITEM_PREFIX}${S}`,
   `${CHANGE_ITEM_PREFIX}${S}`,
 ];

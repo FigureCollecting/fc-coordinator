@@ -26,16 +26,28 @@ const KEY = new Uint8Array(
 let db: SyncDatabase;
 let spine: FakeSpineRead;
 let h: SyncApp;
+/** Ids the fake spine resolves (to a head made from the id); none until a test adds them. */
+const known = new Set<string>();
+let asked = 0;
 
 beforeAll(async () => {
   db = await startSyncDatabase();
   spine = await startFakeSpineRead({
     keys: new Map(),
-    respondProducts: ({ request }) =>
-      create(GetProductsResponseSchema, {
-        productsJson: JSON.stringify({ products: [], unresolved: request.refs.map((r) => ({ sourceItem: r.ref.value })), coverage: {} }),
+    respondProducts: ({ request }) => {
+      const ids = request.refs.map((r) => (r.ref.case === 'sourceItem' ? r.ref.value.nativeId : ''));
+      asked += ids.length;
+      return create(GetProductsResponseSchema, {
+        productsJson: JSON.stringify({
+          products: ids
+            .filter((id) => known.has(id))
+            .map((id) => ({ productId: `00000000-0000-4000-8000-${id.padStart(12, '0')}`, requestedAs: [{ sourceItem: { site: 'mfc', nativeId: id } }] })),
+          unresolved: ids.filter((id) => !known.has(id)).map((nativeId) => ({ sourceItem: { site: 'mfc', nativeId } })),
+          coverage: {},
+        }),
         nextPageToken: '',
-      }),
+      });
+    },
   });
   h = await startSyncApp(db.app, undefined, undefined, undefined, { import: { db: db.app, spineRead: new SpineReadClient(spine.baseUrl), occIdKey: KEY } });
 }, 240_000);
@@ -97,6 +109,20 @@ describe('F14: the placeholder budget', () => {
     }
     expect(added).toEqual([5_000, 5_000, 5_000, 5_000, 0]);
     expect(await held(a.userId)).toEqual({ placeholders: PLACEHOLDER_BUDGET.perMember, copies: PLACEHOLDER_BUDGET.perMember });
+
+    // IMPORT-FILL U2, at the member cap: the spine learns half the member's 20,000 placeholders and the
+    // next export lists only 100 of them. The import also asks the spine about the 19,900 the export
+    // dropped (./alias.ts), 200 a call, and removes their copies, well inside the 120 s request timeout.
+    for (let k = 0; k < 20_000; k += 2) known.add(all[k]!);
+    const before = asked;
+    const t0 = Date.now();
+    const sixth = ok(await a.importMfcExport({ csvText: ['ID,Status', ...all.slice(0, 100).map((id) => `${id},Owned`)].join('\n'), exportDate: '2026-12-06' }));
+    const ms = Date.now() - t0;
+    console.log(`U2 CAP IMPORT: 20,000 placeholders, 100 listed, 19,900 dropped: ${ms} ms, ${asked - before} ids asked`);
+    expect(asked - before).toBe(20_000);
+    expect(sixth).toMatchObject({ resolved: 50, unchanged: 100, removed: 19_900, occurrencesRemoved: 19_900 });
+    // 35 s on a PC, 61 s on a CI runner that shares its cores with the coverage gate's child run.
+    expect(ms).toBeLessThan(100_000);
   }, 600_000);
 
   it('a 2 MiB Count-99 export stops at 10,000 placeholder copies', async () => {

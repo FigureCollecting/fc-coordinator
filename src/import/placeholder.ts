@@ -40,6 +40,10 @@ export function unph(head: string): string | null {
   return DEMAND_ID_SHAPE.test(id) && ph('mfc', id) === head ? id : null;
 }
 
+/** Every placeholder head lies in this uuid range (uuid order is byte order); unph is the exact test. */
+export const PH_LOW = 'fc1d0001-0000-8000-8000-000000000000';
+export const PH_HIGH = 'fc1d0001-ffff-8fff-8fff-00000000ffff';
+
 /** Whether `head` is the placeholder head of `id`. */
 export const isPlaceholderOf = (head: string, id: string): boolean => unph(head) === id;
 

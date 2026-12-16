@@ -23,12 +23,17 @@ import { canonicalVersion, SERVER_DEVICE_ID } from '@figurecollecting/fc-api-con
 import { applyEvent, readFacet, serverNow, type Facet, type FeedTransaction, type SqlClient } from '../sync/store.js';
 import { decide, emptyEffect, finalKinds, keepEffect, keptByAnswer, keptEndedByRealign, KINDS, lackedRows, mergeEffects, mfcField, realign, takeEffect, View, type Effect } from './figure.js';
 import { importOccId } from './occ.js';
-import { CHANGE_ITEM_PREFIX, FIGURE_ITEM_PREFIX, rowsOfSide, type KeptCopy } from './plan.js';
+import { Code, ConnectError } from '@connectrpc/connect';
+import type { SpineCatalog } from '../connect/catalog.js';
+import { aliasState, phOf } from './alias.js';
+import { ph, unph } from './placeholder.js';
+import { resolveMfcIds } from './resolve.js';
+import { CHANGE_ITEM_PREFIX, FIGURE_ITEM_PREFIX, rowsOfSide, type ImportState, type KeptCopy, type Row } from './plan.js';
 import type { Field, Kind } from './rows.js';
 import type { HoldPolicy } from '../sync/service.js';
 import { createLatePolicy } from './holds.js';
-import { keptEndedBy } from './replay.js';
-import { pendingReview, readFigureState, saveBases, saveKept } from './store.js';
+import { keptEndedBy, type FrameBefore } from './replay.js';
+import { lastSettled, pendingReview, readFigureState, saveBases, saveKept } from './store.js';
 import { writeVersion } from './version.js';
 import { render, type Listed, type Shown, type Write } from './writes.js';
 
@@ -47,7 +52,13 @@ export interface ImportHooks {
    * An upsert of res/mfc/{S}: accepted and applied, or STALE, in the Push transaction under the
    * user lock. Undefined for any other edit, which the Push places by LWW.
    */
-  answer(tx: SqlClient, userId: string, edit: Facet, feed: FeedTransaction): Promise<{ applied: boolean; current: Facet | undefined } | undefined>;
+  answer(tx: SqlClient, userId: string, edit: Facet, feed: FeedTransaction, live?: LiveGroups): Promise<{ applied: boolean; current: Facet | undefined } | undefined>;
+  /**
+   * Before the Push takes the user's lock: for each figure S a res/mfc/{S} key of the Push answers, the
+   * heads its placeholders have NOW, the spine asked fresh (./alias.ts). Never throws; a figure whose
+   * placeholders the spine could not be asked about is 'unavailable', and its answer is refused.
+   */
+  prepare(db: SqlClient, userId: string, facetKeys: readonly string[]): Promise<LiveGroups>;
   /** After a Push's edits are applied: a knowing keep the user's own edit ends (the copy left its kind or figure). */
   applied(tx: SqlClient, userId: string, edits: readonly Facet[]): Promise<void>;
   /** StatusResponse.pending_review. */
@@ -55,6 +66,12 @@ export interface ImportHooks {
   /** HELD and the replay of a late edit (./holds.ts), with the import's own key. */
   late: HoldPolicy;
 }
+
+/**
+ * By answered figure S: S's other heads now (each placeholder of S's figure and the head the spine
+ * resolves its id to), or 'unavailable'. A figure that touches no placeholder is absent: no lookup.
+ */
+export type LiveGroups = ReadonlyMap<string, readonly string[] | 'unavailable'>;
 
 const ANSWER_KEY = /^res\/mfc\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/;
 
@@ -89,9 +106,34 @@ function listedWrites(listed: Listed, shown: Shown): Write[] {
 
 const isKind = (s: string | undefined): s is Kind => (KINDS as readonly (string | undefined)[]).includes(s);
 
-export function createImportHooks(occIdKey: Uint8Array | null): ImportHooks {
+export function createImportHooks(occIdKey: Uint8Array | null, spineRead: SpineCatalog | null = null, now: () => Date = () => new Date()): ImportHooks {
   return {
-    async answer(tx, userId, edit, feed) {
+    async prepare(db, userId, facetKeys) {
+      const out = new Map<string, readonly string[] | 'unavailable'>();
+      const figures = new Set(facetKeys.flatMap((k) => ANSWER_KEY.exec(k)?.slice(1, 2) ?? []));
+      for (const S of figures) {
+        // The ids of S's placeholders: S itself, a placeholder its import grouped with it, and each row
+        // of S whose placeholder the member holds a copy or a figure value under.
+        const ids = new Set([...(await sideIdsOf(db, userId, S)), ...(await rowIdsOf(db, userId, S))]);
+        const phIds = new Set<string>();
+        for (const hd of [S, ...((await lastFrame(db, userId, S))?.alias ?? [])]) {
+          const id = unph(hd);
+          if (id !== null) phIds.add(id);
+        }
+        for (const p of await heldOf(db, userId, [...ids].filter((id) => !phIds.has(id)).flatMap((id) => phOf(id) ?? []))) phIds.add(unph(p)!);
+        if (phIds.size === 0) continue;
+        try {
+          const real = await resolveMfcIds(spineRead, [...phIds], now().toISOString());
+          const heads = [...phIds].flatMap((id) => [ph('mfc', id), ...(real.has(id) ? [real.get(id)!] : [])]);
+          out.set(S, [...new Set(heads)].filter((hd) => hd !== S));
+        } catch {
+          out.set(S, 'unavailable');
+        }
+      }
+      return out;
+    },
+
+    async answer(tx, userId, edit, feed, live) {
       const m = ANSWER_KEY.exec(edit.facetKey);
       if (m === null || edit.op !== 'upsert') return undefined;
       const S = m[1]!;
@@ -102,10 +144,22 @@ export function createImportHooks(occIdKey: Uint8Array | null): ImportHooks {
       if (occIdKey === null) return stale();
       const occId = (mfcId: string, ordinal: number) => importOccId(occIdKey, userId, mfcId, ordinal);
 
-      const head = await tx.query<{ side: string }>('SELECT side FROM import_figure_item WHERE user_id = $1 AND head_id = $2', [userId, S]);
-      const sideIds = head.rows.length > 0 ? Object.keys(JSON.parse(head.rows[0]!.side) as object) : [];
-      const st = await readFigureState(tx, userId, S, [...sideIds, ...(await rowIdsOf(tx, userId, S))]);
+      // A placeholder's figure is answered whole (./alias.ts): the heads the import that decided it
+      // grouped (its frame), and the heads its placeholders have now (`live`, asked before the lock).
+      // Never on a partial group: when the spine could not be asked, the Push is refused, retryable.
+      const fresh = live?.get(S);
+      if (fresh === 'unavailable') throw new ConnectError('the catalogue cannot be asked about this figure now: retry later', Code.Unavailable);
+      const sideIds = await sideIdsOf(tx, userId, S);
+      const frame = await lastFrame(tx, userId, S);
+      const members = [...new Set([...(frame?.alias ?? []), ...(fresh ?? [])])];
+      const parts = [await readFigureState(tx, userId, S, [...sideIds, ...(await rowIdsOf(tx, userId, S))])];
+      for (const hd of members) parts.push(await readFigureState(tx, userId, hd, await rowIdsOf(tx, userId, hd)));
+      const own = { ...combine(parts), settled: await lastSettled(tx, userId, [S, ...members]) };
+      const alias = new Map(members.map((hd) => [hd, S]));
+      const st = aliasState(own, alias);
       const v = new View(st);
+      // Each row keeps the head it names when its base moves (the BASE RULE).
+      const headOfRow = (r: Row): Row => ({ ...r, head: own.rowBases.get(r.id)?.head ?? frame?.rows.find((x) => x.id === r.id)?.head ?? S });
       const shown = { edited_at: ans.edited_at, tz: ans.tz };
 
       if (ans.item === 'figure') {
@@ -151,7 +205,7 @@ export function createImportHooks(occIdKey: Uint8Array | null): ImportHooks {
         const add = new Map<string, KeptCopy>([...keptByAnswer(ans.choice, item.comps, d.removals, final)].map(([c, kind]) => [c, { head: S, kind }]));
         const gone = keptEndedByRealign(new Map([...st.kept, ...add]), final, bases.copyBases);
         await saveBases(tx, userId, item.raised, {
-          rows: exp,
+          rows: exp.map(headOfRow),
           rowsGone: lackedRows(exp, baseRows).map((r) => r.id),
           copies: bases.copyBases,
           fields: [...bases.fieldBases].map(([field, value]) => ({ head: S, field, value })),
@@ -208,6 +262,46 @@ export function createImportHooks(occIdKey: Uint8Array | null): ImportHooks {
 /** An answer's writes: the server's clock, the reserved server device, minted above each facet. */
 async function answerVersion(tx: SqlClient): Promise<string> {
   return canonicalVersion({ instant: (await serverNow(tx)).iso, counter: 0, deviceId: SERVER_DEVICE_ID });
+}
+
+/** The MFC ids S's pending figure item states MFC's side for; none without an item. */
+async function sideIdsOf(db: SqlClient, userId: string, S: string): Promise<string[]> {
+  const { rows } = await db.query<{ side: string }>('SELECT side FROM import_figure_item WHERE user_id = $1 AND head_id = $2', [userId, S]);
+  return rows.length > 0 ? Object.keys(JSON.parse(rows[0]!.side) as object) : [];
+}
+
+/** Which of these placeholder heads the member holds a copy or a figure value under. */
+async function heldOf(db: SqlClient, userId: string, heads: readonly string[]): Promise<string[]> {
+  if (heads.length === 0) return [];
+  const { rows } = await db.query<{ head: string }>(
+    `SELECT occ_head AS head FROM facet_state WHERE user_id = $1 AND occ_head = ANY($2::text[])
+     UNION
+     SELECT split_part(facet_key, '/', 2) FROM facet_state WHERE user_id = $1 AND facet_key = ANY($3::text[])`,
+    [userId, heads, heads.flatMap((hd) => ['score', 'note', 'wishability'].map((f) => `uf/${hd}/${f}`))],
+  );
+  return rows.map((r) => r.head);
+}
+
+/** S's frame of its latest import (import_frame.before), or null: no frame, or one from before migration 0006. */
+async function lastFrame(tx: SqlClient, userId: string, S: string): Promise<FrameBefore | null> {
+  const { rows } = await tx.query<{ before: FrameBefore | null }>(
+    'SELECT before FROM import_frame WHERE user_id = $1 AND head_id = $2 ORDER BY import_number DESC LIMIT 1',
+    [userId, S],
+  );
+  return rows[0]?.before ?? null;
+}
+
+/** The states of one figure's heads as one state: every head's facets, bases, items and keeps. */
+function combine(parts: readonly ImportState[]): ImportState {
+  const union = <K, V>(pick: (s: ImportState) => ReadonlyMap<K, V>): Map<K, V> => new Map(parts.flatMap((s) => [...pick(s)]));
+  return {
+    facets: union((s) => s.facets),
+    rowBases: union((s) => s.rowBases),
+    copyBases: union((s) => s.copyBases),
+    fieldBases: union((s) => s.fieldBases),
+    items: union((s) => s.items),
+    kept: union((s) => s.kept),
+  };
 }
 
 async function rowIdsOf(tx: SqlClient, userId: string, S: string): Promise<string[]> {

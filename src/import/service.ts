@@ -47,14 +47,15 @@ import {
   transaction,
   type SyncPool,
 } from '../sync/store.js';
+import { aliasOf, aliasState, heldPlaceholders } from './alias.js';
 import { recordDemand } from './demand.js';
 import { importOccId } from './occ.js';
-import { decideRows, labelWrites } from './placeholder.js';
+import { decideRows, isPlaceholderOf, labelWrites } from './placeholder.js';
 import { CHANGE_ITEM_PREFIX, FIGURE_ITEM_PREFIX, planImport } from './plan.js';
-import { frameBefores } from './replay.js';
+import { frameBefores, type FrameBefore } from './replay.js';
 import { resolveMfcIds } from './resolve.js';
 import { readExport, type ExportError, type ExportRow } from './rows.js';
-import { lastImportNumber, readImportState, recordRun, saveBases, saveExportRows } from './store.js';
+import { lastImportNumber, lastSettled, placeholderBases, readImportState, recordRun, saveBases, saveExportRows } from './store.js';
 import { importVersion, writeVersion } from './version.js';
 
 /** import.proto ImportMfcExportRequest.csv_text: at most 2 MiB of UTF-8. */
@@ -115,22 +116,26 @@ export function createImportRoutes(deps: ImportRoutesDeps): (router: ConnectRout
     checkExportDate(req.exportDate, now());
 
     const rows = readRows(req.csvText);
-    const asked = rows.filter((r) => r.reason === undefined);
+    const asked = rows.filter((r) => r.reason === undefined).map((r) => r.id!);
     // The spine lookup stays outside the user's lock; what it means for each row depends on the row
-    // bases, so the rows are decided under the lock (./placeholder.ts).
-    const heads = await resolveMfcIds(
-      deps.spineRead,
-      asked.map((r) => r.id!),
-      now().toISOString(),
-    );
+    // bases, so the rows are decided under the lock (./placeholder.ts). The member's placeholder bases
+    // the export no longer lists are looked up too: a figure the spine has learned is decided whole
+    // even when MFC dropped its row (./alias.ts).
+    const listed = new Set(asked);
+    const dropped = (await placeholderBases(deps.db, userId)).filter((b) => !listed.has(b.id) && isPlaceholderOf(b.head, b.id)).map((b) => b.id);
+    const heads = await resolveMfcIds(deps.spineRead, [...asked, ...dropped], now().toISOString());
 
     const write = async (tx: Parameters<Parameters<typeof transaction>[1]>[0]): Promise<ImportMfcExportResponse> => {
       await boundLockWaits(tx, lockTimeoutMs);
       await lockUser(tx, userId);
       const importNumber = (await lastImportNumber(tx, userId)) + 1;
-      const state = await readImportState(tx, userId);
-      const decided = decideRows(rows, heads, state.rowBases);
+      const read = await readImportState(tx, userId);
+      const decided = decideRows(rows, heads, read.rowBases);
       const { unresolved } = decided;
+      // A placeholder whose id the spine now knows is one figure with its real head (./alias.ts).
+      const alias = aliasOf(decided.rows, read.rowBases, heads, heldPlaceholders(read));
+      // Which head of each such figure an import settled last: its field base is MFC's last statement.
+      const state = { ...read, settled: await lastSettled(tx, userId, [...new Set([...alias.keys(), ...alias.values()])]) };
       const plan = planImport({
         state,
         rows: decided.rows,
@@ -138,6 +143,7 @@ export function createImportRoutes(deps: ImportRoutesDeps): (router: ConnectRout
         importNumber,
         exportDate: req.exportDate,
         occId: (mfcId, ordinal) => importOccId(key, userId, mfcId, ordinal),
+        alias,
       });
       if (plan.beyond.length > 0) {
         throw new ConnectError(
@@ -157,9 +163,23 @@ export function createImportRoutes(deps: ImportRoutesDeps): (router: ConnectRout
       const version = importVersion((await serverNow(tx)).iso, importNumber);
       const feed = new FeedTransaction();
       const labels = labelWrites(decided.created, state.facets, req.exportDate);
+      // A figure value is written above the newest of the figure's heads, so the import's value shows.
+      const seen = aliasState(state, alias);
       for (const w of [...plan.writes, ...labels]) {
-        await applyEvent(tx, userId, { ...w, version: writeVersion(version, state.facets.get(w.facetKey)?.version) }, feed);
+        await applyEvent(tx, userId, { ...w, version: writeVersion(version, seen.facets.get(w.facetKey)?.version) }, feed);
       }
+      // Each figure as the import found it: a late edit is replayed against it (./replay.ts). Each other
+      // head of an aliased figure the import decided gets a frame row naming the figure, so an edit made
+      // under it is late on that figure too.
+      const before = frameBefores(state, plan.figures, plan.exportRows, alias);
+      const beyond = new Set(plan.beyond);
+      const settled = new Set(plan.settled);
+      const others = [...alias].filter(([, S]) => !beyond.has(S));
+      const frames = {
+        figures: [...plan.figures, ...others.map(([m]) => m)],
+        settled: [...plan.settled, ...others.filter(([, S]) => settled.has(S)).map(([m]) => m)],
+        before: new Map([...before, ...others.map(([m, S]): [string, FrameBefore] => [m, { ...before.get(S)!, figure: S }])]),
+      };
       const marker = importMarkerKey(SITE);
       const previous = await readFacet(tx, userId, marker);
       await applyEvent(
@@ -173,10 +193,7 @@ export function createImportRoutes(deps: ImportRoutesDeps): (router: ConnectRout
         exportDate: req.exportDate,
         version,
         markerSeq: await feedHead(tx, userId),
-        figures: plan.figures,
-        settled: plan.settled,
-        // Each figure as the import found it: a late edit is replayed against it (./replay.ts).
-        before: frameBefores(state, plan.figures, plan.exportRows),
+        ...frames,
       });
       await saveBases(tx, userId, importNumber, {
         rows: plan.rowBases,

@@ -15,6 +15,8 @@ import {
 import {
   DeltaRequestSchema,
   DeltaResponseSchema,
+  GetProductsRequestSchema,
+  GetProductsResponseSchema,
   ImportMfcExportRequestSchema,
   ImportMfcExportResponseSchema,
   PushRequestSchema,
@@ -22,6 +24,7 @@ import {
   StatusRequestSchema,
   StatusResponseSchema,
   type DeltaResponse,
+  type GetProductsResponse,
   type ImportMfcExportResponse,
   type PushResponse,
   type StatusResponse,
@@ -40,6 +43,7 @@ import { makeDeviceKey, makeIssuer, makeProof, TEST_ORIGIN, type DeviceKey, type
 
 export const SYNC_SERVICE_PATH = '/coordinator.v1.SyncService';
 export const IMPORT_PATH = '/coordinator.v1.ImportService/ImportMfcExport';
+export const GET_PRODUCTS_PATH = '/coordinator.v1.CatalogService/GetProducts';
 
 export interface SyncApp {
   app: FastifyInstance;
@@ -215,6 +219,10 @@ export class SyncCaller {
 
   importMfcExport(init: MessageInitShape<typeof ImportMfcExportRequestSchema>): Promise<Rpc<ImportMfcExportResponse>> {
     return this.call({ url: IMPORT_PATH }, ImportMfcExportRequestSchema, ImportMfcExportResponseSchema, init);
+  }
+
+  getProducts(init: MessageInitShape<typeof GetProductsRequestSchema>): Promise<Rpc<GetProductsResponse>> {
+    return this.call({ url: GET_PRODUCTS_PATH }, GetProductsRequestSchema, GetProductsResponseSchema, init);
   }
 
   /** Push over the binary protocol: the wire bytes are returned untouched. */
