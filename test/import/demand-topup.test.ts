@@ -15,7 +15,8 @@ import { DISPATCH_LOCK_KEY, dispatchDemand } from '../../src/import/demand-dispa
 import {
   DEFAULT_TOPUP_EVERY_MS,
   TOPUP_LOCK_KEY,
-  TOPUP_MEMBERS_PER_SWEEP,
+  TOPUP_LOOKUP_CAP,
+  TOPUP_MEMBERS_PER_BATCH,
   startDemandTopup,
   sweepDemand,
   topupEveryMs,
@@ -49,6 +50,8 @@ let slowIds = new Set<string>();
 let onSlow: () => void = () => {};
 let spineDown = false;
 let spineCalls = 0;
+/** Every id the spine was asked about, in order. */
+const asked: string[] = [];
 
 beforeAll(async () => {
   db = await startSyncDatabase();
@@ -58,6 +61,7 @@ beforeAll(async () => {
       spineCalls += 1;
       if (spineDown) throw new ConnectError('down', Code.Unavailable);
       const ids = request.refs.map((r) => (r.ref.case === 'sourceItem' ? r.ref.value.nativeId : ''));
+      asked.push(...ids);
       if (ids.some((id) => slowIds.has(id))) {
         onSlow();
         await new Promise((r) => setTimeout(r, spineDelayMs));
@@ -93,19 +97,8 @@ async function utcDay(offset = 0): Promise<string> {
   return (await db.admin.query<{ d: string }>(`SELECT to_char((now() AT TIME ZONE 'UTC')::date + $1::integer, 'YYYY-MM-DD') AS d`, [offset])).rows[0]!.d;
 }
 const deps = (over: Partial<TopupDeps> = {}): TopupDeps => ({ db: db.app, spineRead, log, lockTimeoutMs: 2_000, ...over });
-/** Sweep until no member is due (other tests' members may be due too: at most 20 a sweep). */
-async function sweepAll(day: string, over: Partial<TopupDeps> = {}) {
-  const total = { members: 0, added: 0, skipped: 0, looked_up: 0 };
-  for (let i = 0; i < 20; i += 1) {
-    const c = await sweepDemand(deps({ day: () => day, ...over }));
-    total.members += c.members;
-    total.added += c.added;
-    total.skipped += c.skipped;
-    total.looked_up += c.looked_up;
-    if (c.members < TOPUP_MEMBERS_PER_SWEEP) break;
-  }
-  return total;
-}
+/** One sweep on `day`: it serves every due member (other tests' members may be due too). */
+const sweepAll = (day: string, over: Partial<TopupDeps> = {}) => sweepDemand(deps({ day: () => day, ...over }));
 
 let next = 6_200_000;
 const ids = (n: number) => Array.from({ length: n }, () => String((next += 1)));
@@ -117,6 +110,25 @@ async function quota(userId: string): Promise<{ day: string; released: number }[
   return (await db.admin.query<{ day: string; released: number }>("SELECT to_char(day, 'YYYY-MM-DD') AS day, released FROM import_demand_quota WHERE user_id = $1 ORDER BY day", [userId])).rows;
 }
 const sorted = (xs: readonly string[]) => [...xs].sort();
+/** `n` days after the UTC day `from` (YYYY-MM-DD). */
+const dayAfter = (from: string, n: number) => new Date(Date.parse(`${from}T00:00:00Z`) + n * 86_400_000).toISOString().slice(0, 10);
+/** A member holding placeholder row bases for `list` (import 1, line order = id order), written directly: the sweep reads row bases only. */
+async function seedMember(list: readonly string[]): Promise<string> {
+  const userId = randomUUID();
+  await db.admin.query('INSERT INTO app_user (id) VALUES ($1)', [userId]);
+  await db.admin.query(
+    `INSERT INTO import_row_base (user_id, mfc_id, head_id, kind, count, fields, import_number)
+     SELECT $1, t.id, t.head, 'owned', 1, '{}'::jsonb, 1 FROM unnest($2::text[], $3::uuid[]) AS t(id, head)`,
+    [userId, list, list.map((id) => ph('mfc', id))],
+  );
+  return userId;
+}
+/** Drop seeded members' row bases so later sweeps in this file do not look them up again. */
+async function unseed(userIds: readonly string[]): Promise<void> {
+  await db.admin.query('DELETE FROM import_row_base WHERE user_id = ANY($1::uuid[])', [userIds]);
+}
+/** How many of `mine` the spine was asked about since `from` (an index into `asked`). */
+const askedOf = (mine: ReadonlySet<string>, from: number) => asked.slice(from).filter((id) => mine.has(id)).length;
 
 describe('the knob', () => {
   it('DEMAND_TOPUP_EVERY_MS: default an hour, 0 is off, otherwise one minute to one day', () => {
@@ -185,6 +197,76 @@ describe('F9: misses past the quota are asked for on later days with no re-impor
     await sweepAll(await utcDay(1));
     // Tomorrow's 500: import 1's 200 first, then import 2's lowest 300 ids.
     expect(await demandHas([...first, ...second])).toEqual(sorted([...first, ...second.slice(0, 300)]));
+  }, 120_000);
+});
+
+describe('B1: ids the spine already knows never hold the top-up back', () => {
+  // CH1 (u2a challenger): the spine learns the first K waiting ids some other way (a crawl); they stay
+  // placeholders for good (base rule) and are never queued. The 100 unknown ids behind them must still be.
+  for (const K of [0, 1_999, 2_000, 2_500]) {
+    it(`K = ${K} known ids ahead of 100 unknown: all 100 queued within 2 days, at most ${TOPUP_LOOKUP_CAP} lookups a day`, async () => {
+      const m = await SyncCaller.enrol(h);
+      const misses = ids(500 + K + 100);
+      ok(await m.importMfcExport({ csvText: csv(misses), exportDate: '2026-12-01' }));
+      expect(await demandHas(misses)).toEqual(sorted(misses.slice(0, 500)));
+      const waiting = misses.slice(500);
+      for (const id of waiting.slice(0, K)) known.add(id);
+      const tail = waiting.slice(K);
+      const mine = new Set(misses);
+      for (const d of [1, 2]) {
+        const from = asked.length;
+        await sweepAll(await utcDay(d));
+        expect(askedOf(mine, from)).toBeLessThanOrEqual(TOPUP_LOOKUP_CAP);
+      }
+      expect(await demandHas(tail)).toEqual(sorted(tail));
+    }, 300_000);
+  }
+
+  it('the worst case at the 20,000 member limit: 18,000 known ids, then 2,000 unknown; all queued within 40 days, at most 2,000 lookups a day', async () => {
+    const list = ids(20_000);
+    const userId = await seedMember(list);
+    for (const id of list.slice(0, 18_000)) known.add(id);
+    const unknown = list.slice(18_000);
+    const mine = new Set(list);
+    let day = '2040-01-01';
+    let done = 0;
+    for (let d = 1; d <= 40 && done === 0; d += 1) {
+      day = dayAfter(day, 1);
+      const from = asked.length;
+      await sweepAll(day);
+      expect(askedOf(mine, from), day).toBeLessThanOrEqual(TOPUP_LOOKUP_CAP);
+      if ((await demandHas(unknown)).length === unknown.length) done = d;
+    }
+    await unseed([userId]);
+    // Window 9 is a start every 10 days and gives 500 a visit: the 4th visit, day 31 to 40, ends it.
+    expect(done, 'the day the last unknown id was queued').toBeGreaterThan(30);
+    expect(done).toBeLessThanOrEqual(40);
+  }, 600_000);
+
+  it('19,999 known ids and the one unknown id last: queued within 10 days (it is the 2,000th lookup of its window)', async () => {
+    const list = ids(20_000);
+    const userId = await seedMember(list);
+    for (const id of list.slice(0, 19_999)) known.add(id);
+    const last = list.slice(19_999);
+    let day = '2041-01-01';
+    for (let d = 1; d <= 10; d += 1) {
+      day = dayAfter(day, 1);
+      await sweepAll(day);
+    }
+    await unseed([userId]);
+    expect(await demandHas(last)).toEqual(last);
+  }, 600_000);
+
+  it('stops asking the spine once the day\'s quota is covered: 1,200 unknown ids cost 500 lookups', async () => {
+    const list = ids(1_200);
+    const userId = await seedMember(list);
+    const from = asked.length;
+    // The production lock timeout (no lockTimeoutMs).
+    await sweepDemand({ db: db.app, spineRead, log, day: () => '2042-01-01' });
+    const lookedUp = askedOf(new Set(list), from);
+    await unseed([userId]);
+    expect(lookedUp).toBe(DEMAND_DAILY_QUOTA);
+    expect(await demandHas(list)).toEqual(sorted(list.slice(0, DEMAND_DAILY_QUOTA)));
   }, 120_000);
 });
 
@@ -356,22 +438,26 @@ describe('the sweep itself', () => {
     expect(await demandHas(misses)).toEqual([]);
   });
 
-  it('takes at most 20 members a sweep, and logs one line of counts with no id and no member', async () => {
-    const members = await Promise.all(Array.from({ length: 22 }, () => SyncCaller.enrol(h)));
-    const each = members.map(() => ids(1));
-    for (const [i, m] of members.entries()) ok(await m.importMfcExport({ csvText: csv(each[i]!), exportDate: '2026-12-01' }));
-    await db.admin.query('DELETE FROM mfc_demand WHERE mfc_id = ANY($1::text[])', [each.flat()]);
+  it('S2: one sweep serves every due member, 1,000 of them, and logs one line of counts with no id and no member', async () => {
+    const each = Array.from({ length: 1_000 }, () => ids(1));
+    const members: string[] = [];
+    for (const list of each) members.push(await seedMember(list));
     const day = '2031-01-01';
     lines.length = 0;
-    const first = await sweepDemand(deps({ day: () => day }));
-    expect(first.members).toBe(TOPUP_MEMBERS_PER_SWEEP);
+    const swept = await sweepDemand(deps({ day: () => day }));
+    const queued = await demandHas(each.flat());
+    const marked = (await db.admin.query<{ n: string }>('SELECT count(*) AS n FROM import_demand_quota WHERE user_id = ANY($1::uuid[]) AND day = $2', [members, day])).rows[0]!.n;
+    await unseed(members);
+    // Fifty batches of 20 in one sweep.
+    expect(TOPUP_MEMBERS_PER_BATCH).toBe(20);
+    expect(swept.members).toBeGreaterThanOrEqual(1_000);
+    expect(queued).toEqual(sorted(each.flat()));
+    expect(Number(marked)).toBe(1_000);
     expect(lines).toHaveLength(1);
     const text = JSON.stringify(lines[0]);
-    expect(lines[0]!.obj).toMatchObject({ event: 'demand.topup', members: 20, stopped: 'none' });
-    expect(members.some((m) => text.includes(m.userId)) || each.flat().some((id) => text.includes(id))).toBe(false);
-    await sweepAll(day);
-    expect(await demandHas(each.flat())).toEqual(sorted(each.flat()));
-  }, 180_000);
+    expect(lines[0]!.obj).toMatchObject({ event: 'demand.topup', stopped: 'none' });
+    expect(members.some((u) => text.includes(u)) || each.flat().some((id) => text.includes(id))).toBe(false);
+  }, 300_000);
 
   it('a failing database is logged as an error and never throws out of the timer', async () => {
     lines.length = 0;
