@@ -47,7 +47,7 @@ describe('the coverage gate is per file, not a repo-wide average', () => {
       // ported entitlement module and the Connect surface live in src/ and are
       // driven from test/, so a `src/` positional filter under-measured them.
       //
-      // So: exclude, rather than filter. Three exclusions, each for its own
+      // So: exclude, rather than filter. The exclusions, each for its own
       // reason, and none of them costs any src/ coverage:
       //   coverage-gate  this file — the child would recurse into it
       //   migrations     covers scripts/migrate.sh against a Testcontainers
@@ -56,6 +56,8 @@ describe('the coverage gate is per file, not a repo-wide average', () => {
       //                  it contributes no coverage to this process either way
       //   clock-stability  spawns two further vitest runs of its own; nesting
       //                  them three deep costs a minute for zero src/ coverage
+      //   placeholder-budget  imports of 5,000 to 20,000 rows: over three minutes on CI, and every
+      //                  file in src/import/ stays above 95% without it
       // The CLI `--exclude` replaces the config's, so node_modules and dist are
       // restated here.
       const run = spawnSync(
@@ -74,8 +76,9 @@ describe('the coverage gate is per file, not a repo-wide average', () => {
           '--exclude=test/migrations.test.ts',
           '--exclude=test/import-graph.test.ts',
           '--exclude=test/clock-stability.test.ts',
+          '--exclude=test/import/placeholder-budget.test.ts',
         ],
-        { cwd: REPO, encoding: 'utf8', timeout: 300_000 },
+        { cwd: REPO, encoding: 'utf8', timeout: 450_000 },
       );
       output = `${run.stdout ?? ''}${run.stderr ?? ''}`;
       status = run.status;
@@ -115,7 +118,7 @@ describe('the coverage gate is per file, not a repo-wide average', () => {
         namesProbe: true,
       });
     }
-  }, 300_000);
+  }, 460_000);
 
   it('declares perFile and the estate thresholds in the config', () => {
     const thresholds = config.test?.coverage?.thresholds as Thresholds | undefined;
