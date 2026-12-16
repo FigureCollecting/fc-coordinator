@@ -158,6 +158,75 @@ export async function applyEvent(
   return { applied: true, current: event };
 }
 
+/** The most events one applyEvents statement writes: bounds a statement's memory at any import size. */
+export const APPLY_CHUNK = 5_000;
+
+const bySeq = (a: bigint, b: bigint): number => (a < b ? -1 : a > b ? 1 : 0);
+
+/**
+ * applyEvent for many events of one server transaction, set-based (IMPORT-FILL U3-2): the same feed
+ * events, in the same order, and the same facet_state as calling applyEvent for each in turn, in a
+ * few statements instead of two per event. The caller holds lockUser.
+ * - One read FOR UPDATE of every key; last writer wins in memory, in the given order, so a key
+ *   repeated in the batch is written again only when the repeat is newer, as the loop would.
+ * - seq: numbers taken from feed_event_seq and handed out sorted, in the given order. Never left to
+ *   the order an INSERT ... SELECT happens to evaluate nextval in, which Postgres does not promise.
+ * - opens_txn: on the first event written, only if it is the first of `feed`, as applyEvent.
+ * - An account preference (ERASED_WHEN_REPLACED) is refused: its replaced value is erased, which only
+ *   applyEvent does.
+ * Returns how many events were written.
+ */
+export async function applyEvents(tx: SqlClient, userId: string, events: readonly Facet[], feed: FeedTransaction, chunk = APPLY_CHUNK): Promise<number> {
+  if (events.some((e) => ERASED_WHEN_REPLACED.has(e.facetKey))) {
+    throw new Error('applyEvents does not write an account preference: use applyEvent');
+  }
+  if (events.length === 0) return 0;
+  const { rows } = await tx.query<{ facet_key: string; version: string }>(
+    'SELECT facet_key, version FROM facet_state WHERE user_id = $1 AND facet_key = ANY($2::text[]) FOR UPDATE',
+    [userId, [...new Set(events.map((e) => e.facetKey))]],
+  );
+  const stored = new Map(rows.map((r) => [r.facet_key, r.version]));
+  const written: Facet[] = [];
+  for (const e of events) {
+    const current = stored.get(e.facetKey);
+    if (current !== undefined && compareVersion(e.version, current) <= 0) continue;
+    stored.set(e.facetKey, e.version);
+    written.push(e);
+  }
+  if (written.length === 0) return 0;
+  const seqs = (
+    await tx.query<{ seq: string }>("SELECT nextval('feed_event_seq')::text AS seq FROM generate_series(1, $1::integer)", [written.length])
+  ).rows
+    .map((r) => BigInt(r.seq))
+    .sort(bySeq)
+    .map(String);
+  const opens = written.map((_, i) => i === 0 && feed.opens());
+  for (let at = 0; at < written.length; at += chunk) {
+    const part = written.slice(at, at + chunk);
+    await tx.query(
+      `INSERT INTO feed_event (seq, user_id, facet_key, version, op, payload, opens_txn)
+       SELECT e.seq, $1, e.facet_key, e.version, e.op, e.payload, e.opens_txn
+         FROM unnest($2::bigint[], $3::text[], $4::text[], $5::text[], $6::text[], $7::boolean[]) AS e(seq, facet_key, version, op, payload, opens_txn)`,
+      [userId, seqs.slice(at, at + chunk), part.map((e) => e.facetKey), part.map((e) => e.version), part.map((e) => e.op), part.map((e) => e.payload), opens.slice(at, at + chunk)],
+    );
+  }
+  // facet_state: each key's last event, once (a key twice in one statement would be 21000).
+  const last = new Map(written.map((e, i) => [e.facetKey, i]));
+  const finals = [...last.values()].sort((a, b) => a - b);
+  for (let at = 0; at < finals.length; at += chunk) {
+    const part = finals.slice(at, at + chunk);
+    await tx.query(
+      `INSERT INTO facet_state (user_id, facet_key, version, op, payload, seq)
+       SELECT $1, s.facet_key, s.version, s.op, s.payload, s.seq
+         FROM unnest($2::text[], $3::text[], $4::text[], $5::text[], $6::bigint[]) AS s(facet_key, version, op, payload, seq)
+       ON CONFLICT (user_id, facet_key) DO UPDATE
+         SET version = EXCLUDED.version, op = EXCLUDED.op, payload = EXCLUDED.payload, seq = EXCLUDED.seq`,
+      [userId, part.map((i) => written[i]!.facetKey), part.map((i) => written[i]!.version), part.map((i) => written[i]!.op), part.map((i) => written[i]!.payload), part.map((i) => seqs[i]!)],
+    );
+  }
+  return written.length;
+}
+
 /** An edit a Push answered HELD (import.proto HELD): kept, not applied, with its basis. */
 export interface HeldEdit extends Facet {
   clientId: string;

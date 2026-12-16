@@ -39,6 +39,7 @@ import {
   FeedTransaction,
   LOCK_NOT_AVAILABLE,
   applyEvent,
+  applyEvents,
   boundLockWaits,
   feedHead,
   lockUser,
@@ -168,9 +169,14 @@ export function createImportRoutes(deps: ImportRoutesDeps): (router: ConnectRout
       const labels = labelWrites(decided.created, state.facets, req.exportDate);
       // A figure value is written above the newest of the figure's heads, so the import's value shows.
       const seen = aliasState(state, alias);
-      for (const w of [...plan.writes, ...labels]) {
-        await applyEvent(tx, userId, { ...w, version: writeVersion(version, seen.facets.get(w.facetKey)?.version) }, feed);
-      }
+      // Set-based (IMPORT-FILL U3-2): the feed and state the per-event applyEvent loop wrote, in a
+      // few statements, so the lock a sibling device's Push waits on is held for about a second.
+      await applyEvents(
+        tx,
+        userId,
+        [...plan.writes, ...labels].map((w) => ({ ...w, version: writeVersion(version, seen.facets.get(w.facetKey)?.version) })),
+        feed,
+      );
       // Each figure as the import found it: a late edit is replayed against it (./replay.ts). Each other
       // head of an aliased figure the import decided gets a frame row naming the figure, so an edit made
       // under it is late on that figure too.
