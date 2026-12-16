@@ -22,7 +22,9 @@
 //     500 unknown ids ahead of it in that window took the day. So with n <= 20,000
 //     (PLACEHOLDER_BUDGET.perMember) and nothing else spending the member's quota, every unknown id is
 //     queued within 4 * ceil(n / 2,000) <= 40 days of the member's last import, whatever the spine
-//     knows; a list of at most C placeholders is always scanned oldest import first.
+//     knows; a list of at most C placeholders is always scanned oldest import first. The bound assumes
+//     the list does not change in that time (no import in between): an import that changes n or
+//     renumbers rows restarts it, and queues its own unknown placeholders itself.
 //   - Then ONE short transaction under the member's lock, as an import takes it (lock_timeout bounded):
 //     recordDemand re-reads the day's quota, adds what is left, and writes the day's quota row even
 //     at 0, so a member is looked at once a day.

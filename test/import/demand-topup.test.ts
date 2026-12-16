@@ -438,6 +438,30 @@ describe('the sweep itself', () => {
     expect(await demandHas(misses)).toEqual([]);
   });
 
+  it('a sweep whose members are all skipped ends: 25 due members, more than one batch, the spine down', async () => {
+    const members: string[] = [];
+    for (let i = 0; i < TOPUP_MEMBERS_PER_BATCH + 5; i += 1) members.push(await seedMember(ids(1)));
+    // A skipped member stays due, so only the keyset moves the sweep on. A sweep that loops is stopped
+    // after 20 s, which fails here as 'shutdown' instead of hanging the suite.
+    let guard = false;
+    const timer = setTimeout(() => {
+      guard = true;
+    }, 20_000);
+    spineDown = true;
+    try {
+      const c = await sweepDemand(deps({ day: () => '2030-02-01', stopping: () => guard }));
+      expect(c.stopped).toBe('none');
+      expect(c.members).toBeGreaterThanOrEqual(members.length);
+      // Every seeded member is skipped (another file member with nothing to ask may be served).
+      expect(c.skipped).toBeGreaterThanOrEqual(members.length);
+      expect(c.added).toBe(0);
+    } finally {
+      spineDown = false;
+      clearTimeout(timer);
+      await unseed(members);
+    }
+  }, 60_000);
+
   it('S2: one sweep serves every due member, 1,000 of them, and logs one line of counts with no id and no member', async () => {
     const each = Array.from({ length: 1_000 }, () => ids(1));
     const members: string[] = [];
