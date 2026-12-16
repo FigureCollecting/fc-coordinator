@@ -156,14 +156,21 @@ describe('aliasState: the import view of one figure', () => {
     expect(v.kept.get('o3')!.head).toBe(R2);
   });
 
-  it("S's field base is its own, else a member's; a stated value outranks a member's none; no base anywhere: none", () => {
-    const st = state([], {
+  it("S's field base comes from the head the shown value comes from, else the next newest, else S's own, else a member's; no base anywhere: none", () => {
+    const bases = {
       fieldBases: new Map([
         [P, new Map<'score' | 'note' | 'wishability', number | string | null>([['score', null], ['note', 'n']])],
         [R1, new Map<'score' | 'note' | 'wishability', number | string | null>([['score', 6], ['note', 'other'], ['wishability', 3]])],
       ]),
-    });
-    expect([...aliasState(st, alias).fieldBases.get(P)!]).toEqual([['score', 6], ['note', 'n'], ['wishability', 3]]);
+    };
+    // No figure value anywhere: S's own, else a member's.
+    expect([...aliasState(state([], bases), alias).fieldBases.get(P)!]).toEqual([['score', null], ['note', 'n'], ['wishability', 3]]);
+    // The shown score is R's (newer), the shown note P's: each base from the head its value comes from.
+    const shownFrom = state([up(`uf/${P}/score`, { score: 1 }, OLD), up(`uf/${R1}/score`, { score: 6 }, NEW), up(`uf/${P}/note`, { note: 'n' }, NEW), gone(`uf/${R1}/note`, OLD)], bases);
+    expect([...aliasState(shownFrom, alias).fieldBases.get(P)!]).toEqual([['score', 6], ['note', 'n'], ['wishability', 3]]);
+    // The newest head has no base for the field: the next newest head's.
+    const fallBack = state([up(`uf/${R1}/note`, { note: 'x' }, NEW), up(`uf/${P}/note`, { note: 'n' }, OLD)], { fieldBases: new Map([[P, new Map<'score' | 'note' | 'wishability', number | string | null>([['note', 'n']])]]) });
+    expect([...aliasState(fallBack, alias).fieldBases.get(P)!]).toEqual([['note', 'n']]);
     expect(aliasState(state([]), alias).fieldBases.has(P)).toBe(false);
   });
 });

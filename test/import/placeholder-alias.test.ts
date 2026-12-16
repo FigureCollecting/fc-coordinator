@@ -346,13 +346,59 @@ describe('F5c: the alias target is itself an import head (N merged into M)', () 
 });
 
 describe("F5c: the merged figure's field base", () => {
-  it("R's own base states no score, ph(N)'s states 6: the member's 9 under R is their own change, no conflict, as the twin", async () => {
+  it("ph(N)'s score changed after R's; after the learn MFC changes it again: the base of the head the shown value comes from, as the twin", async () => {
     const run = async (twin: boolean) => {
       const u = await SyncCaller.enrol(h);
       const [m] = ids(1, true);
       const [n] = ids(1, false);
       if (twin) known.set(n!, headFor(m!));
-      ok(await u.importMfcExport({ csvText: mfcCsv([row(m!), row(n!, { score: '6/10' })]), exportDate: '2026-12-01' }));
+      ok(await u.importMfcExport({ csvText: mfcCsv([row(m!, { score: '5/10' }), row(n!, { score: '6/10' })]), exportDate: '2026-12-01' }));
+      await new Promise((r) => setTimeout(r, 1_100));
+      ok(await u.importMfcExport({ csvText: mfcCsv([row(m!, { score: '5/10' }), row(n!, { score: '8/10' })]), exportDate: '2026-12-02' }));
+      known.set(n!, headFor(m!));
+      await new Promise((r) => setTimeout(r, 1_100));
+      const third = ok(await u.importMfcExport({ csvText: mfcCsv([row(m!, { score: '5/10' }), row(n!, { score: '9/10' })]), exportDate: '2026-12-03' }));
+      const all = fold((await drain(u)).events);
+      return { third: counts(third), fig: shownFigure(all, [headFor(m!), ph('mfc', n!)]) };
+    };
+    const R = await run(true);
+    const P = await run(false);
+    expect(R).toMatchObject({ third: { conflictsRaised: 0 }, fig: { score: 9 } });
+    expect(P).toEqual(R);
+  }, 240_000);
+
+  it('MFC cleared M\'s score, ph(N) still states 6; after the learn MFC changes N\'s score to 7: as the twin', async () => {
+    const run = async (twin: boolean) => {
+      const u = await SyncCaller.enrol(h);
+      const [m] = ids(1, true);
+      const [n] = ids(1, false);
+      if (twin) known.set(n!, headFor(m!));
+      ok(await u.importMfcExport({ csvText: mfcCsv([row(m!, { score: '5/10' }), row(n!, { score: '6/10' })]), exportDate: '2026-12-01' }));
+      await new Promise((r) => setTimeout(r, 1_100));
+      ok(await u.importMfcExport({ csvText: mfcCsv([row(m!), row(n!, { score: '6/10' })]), exportDate: '2026-12-02' }));
+      known.set(n!, headFor(m!));
+      await new Promise((r) => setTimeout(r, 1_100));
+      const third = ok(await u.importMfcExport({ csvText: mfcCsv([row(m!), row(n!, { score: '7/10' })]), exportDate: '2026-12-03' }));
+      const all = fold((await drain(u)).events);
+      return { third: counts(third), fig: shownFigure(all, [headFor(m!), ph('mfc', n!)]) };
+    };
+    const R = await run(true);
+    const P = await run(false);
+    console.log('FB twin', JSON.stringify(R));
+    console.log('FB ph  ', JSON.stringify(P));
+    expect.soft(P).toEqual(R);
+  }, 240_000);
+
+  it("R's own base says MFC cleared the score (null), ph(N)'s states 6: the member's 9 under R is their own change, no conflict, as the twin", async () => {
+    const run = async (twin: boolean) => {
+      const u = await SyncCaller.enrol(h);
+      const [m] = ids(1, true);
+      const [n] = ids(1, false);
+      if (twin) known.set(n!, headFor(m!));
+      ok(await u.importMfcExport({ csvText: mfcCsv([row(m!, { score: '5/10' }), row(n!, { score: '6/10' })]), exportDate: '2026-12-01' }));
+      await new Promise((r) => setTimeout(r, 1_100));
+      // MFC clears M's score: R's field base becomes null.
+      ok(await u.importMfcExport({ csvText: mfcCsv([row(m!), row(n!, { score: '6/10' })]), exportDate: '2026-12-02' }));
       known.set(n!, headFor(m!));
       const { cursor } = await drain(u);
       ok(await u.push({ clientId: randomUUID(), events: [edit(u, `uf/${headFor(m!)}/score`, { score: 9 }, cursor)] }));

@@ -113,24 +113,23 @@ export function aliasState(st: ImportState, alias: Alias): ImportState {
   const fieldBases = new Map<string, ReadonlyMap<Field, Value | null>>(st.fieldBases);
   for (const [S, members] of membersOf(alias)) {
     const heads = [S, ...members];
-    for (const field of FIELDS) {
-      // The value the app shows: the higher version across the figure's heads (sync.proto ER MERGES).
-      let newest: Facet | undefined;
-      for (const hd of heads) {
-        const f = st.facets.get(`uf/${hd}/${field}`);
-        if (f !== undefined && (newest === undefined || compareVersion(f.version, newest.version) > 0)) newest = f;
-      }
-      if (newest !== undefined) facets.set(`uf/${S}/${field}`, { ...newest, facetKey: `uf/${S}/${field}` });
-    }
-    // MFC's last statement for the figure: S's own, else the first a member's base holds.
     const merged = new Map<Field, Value | null>();
     for (const field of FIELDS) {
-      for (const hd of heads) {
-        const b = st.fieldBases.get(hd);
-        if (b === undefined || !b.has(field)) continue;
-        const value = b.get(field)!;
-        if (!merged.has(field) || (merged.get(field) === null && value !== null)) merged.set(field, value);
-      }
+      // The value the app shows: the higher version across the figure's heads (sync.proto ER MERGES).
+      const byVersion = heads
+        .flatMap((hd) => {
+          const f = st.facets.get(`uf/${hd}/${field}`);
+          return f === undefined ? [] : [{ hd, f }];
+        })
+        .sort((x, y) => compareVersion(y.f.version, x.f.version));
+      const newest = byVersion[0]?.f;
+      if (newest !== undefined) facets.set(`uf/${S}/${field}`, { ...newest, facetKey: `uf/${S}/${field}` });
+      // MFC's last statement for the figure, judged against the value shown: the base of the head that
+      // value comes from (the head an import last wrote it under), else the next newest head's, else
+      // S's own, else a member's.
+      const order = [...byVersion.map((x) => x.hd), ...heads];
+      const from = order.find((hd) => st.fieldBases.get(hd)?.has(field) === true);
+      if (from !== undefined) merged.set(field, st.fieldBases.get(from)!.get(field)!);
     }
     if (merged.size > 0) fieldBases.set(S, merged);
   }
