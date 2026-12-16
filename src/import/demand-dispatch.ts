@@ -31,7 +31,7 @@ export const DEFAULT_DEMAND_PER_RUN = 25;
 export const MAX_DEMAND_PER_RUN = 100;
 /** How long one POST may take before the run stops. */
 export const DEFAULT_DISPATCH_TIMEOUT_MS = 10_000;
-/** The run's session advisory lock: migrate.sh's key ("fccoordi") plus one. */
+/** The run's session advisory lock: migrate.sh's key ("fccoordi") plus one. Plus two is the daily top-up's (./demand-topup.ts TOPUP_LOCK_KEY). */
 export const DISPATCH_LOCK_KEY = '7377849944825291882';
 /** Every URL sent: the mfc item page, its id 1 to 16 digits with no leading zero, nothing after it. */
 export const DEMAND_URL_SHAPE = /^https:\/\/myfigurecollection\.net\/item\/[1-9][0-9]{0,15}$/;

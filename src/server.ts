@@ -30,7 +30,9 @@
 //      h2c to ingest-server's READ_H2C_PORT (:50062), never the HTTP/1.1
 //      :50052 — MEDIA_PUBLIC_BASE_URL (unset = no images), OPENFGA_* for
 //      the entitlement Check and ENTITLEMENT_SIGNING_* for the mint — each of
-//      which, left unset, degrades to a redacted read rather than an outage.
+//      which, left unset, degrades to a redacted read rather than an outage,
+//      DEMAND_TOPUP_EVERY_MS (default 3600000, 0 = off, else 60000 to
+//      86400000) for the daily demand top-up (import/demand-topup.ts).
 //
 // Transport security is the substrate's job: the Linkerd sidecar (mTLS +
 // AuthorizationPolicy) fronts this port, and the Postgres hop is secured by
@@ -42,6 +44,7 @@ import { createAccessTokenVerifier, createJwksFor } from './auth/oidc.js';
 import { createDeviceStore } from './auth/plugin.js';
 import { productionConnectOptions } from './connect/register.js';
 import { createCoordinatorPool, describeTarget } from './db/pool.js';
+import { startDemandTopup, topupEveryMs } from './import/demand-topup.js';
 import { startTelemetry } from './platform/telemetry.js';
 
 const port = Number(process.env['COORDINATOR_PORT'] ?? '5052');
@@ -56,6 +59,10 @@ const authConfig = resolveAuthConfig();
 // Defaults to `/api`, the shape the public edge forwards. Resolved here rather
 // than inside buildApp so the factory stays free of environment reads.
 const routePrefix = resolveRoutePrefix();
+
+// The coordinator.v1 Connect surface (see `compare` below), built once so the
+// demand top-up shares its spine client.
+const connectOptions = productionConnectOptions(pool);
 
 const app = buildApp({
   db: pool,
@@ -86,8 +93,13 @@ const app = buildApp({
   // which is the whole point of the shared declaration in src/identity.ts. The
   // subject a caller is entitled AS is therefore the subject the DPoP proof was
   // verified for, and there is no path by which a client can name its own.
-  compare: productionConnectOptions(pool),
+  compare: connectOptions,
 });
+
+// IMPORT-FILL: the daily demand top-up (src/import/demand-topup.ts holds every
+// decision). DEMAND_TOPUP_EVERY_MS is read here so a bad value stops the process
+// before listen, as the auth settings above do.
+const topup = startDemandTopup({ db: pool, spineRead: connectOptions.import?.spineRead ?? null, everyMs: topupEveryMs(process.env), log: app.log });
 
 // /healthz no longer reports the database target: it is the one unauthenticated
 // route, and host:port/dbname is a map of the estate. Operators still get it,
@@ -112,8 +124,9 @@ const shutdown = (signal: string): void => {
   if (shuttingDown) return;
   shuttingDown = true;
   app.log.info({ signal }, 'draining');
-  void app
-    .close()
+  void topup
+    .stop()
+    .then(() => app.close())
     .then(() => pool.end())
     .then(() => telemetry.shutdown())
     .then(() => process.exit(0));
