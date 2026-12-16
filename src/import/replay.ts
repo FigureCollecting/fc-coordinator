@@ -26,6 +26,11 @@ export interface FrameBefore {
   occs: string[];
   /** The other heads the import decided as S's figure (./alias.ts); absent when none. */
   alias?: string[];
+  /**
+   * On the frame row of such another head only: S. The row carries S's frame, so an edit made under
+   * that head (the app writes under a placeholder's card head) is late on S and replayed there.
+   */
+  figure?: string;
 }
 
 /** One import's frame of S. */

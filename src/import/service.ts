@@ -52,7 +52,7 @@ import { recordDemand } from './demand.js';
 import { importOccId } from './occ.js';
 import { decideRows, isPlaceholderOf, labelWrites } from './placeholder.js';
 import { CHANGE_ITEM_PREFIX, FIGURE_ITEM_PREFIX, planImport } from './plan.js';
-import { frameBefores } from './replay.js';
+import { frameBefores, type FrameBefore } from './replay.js';
 import { resolveMfcIds } from './resolve.js';
 import { readExport, type ExportError, type ExportRow } from './rows.js';
 import { lastImportNumber, placeholderBases, readImportState, recordRun, saveBases, saveExportRows } from './store.js';
@@ -166,6 +166,18 @@ export function createImportRoutes(deps: ImportRoutesDeps): (router: ConnectRout
       for (const w of [...plan.writes, ...labels]) {
         await applyEvent(tx, userId, { ...w, version: writeVersion(version, seen.facets.get(w.facetKey)?.version) }, feed);
       }
+      // Each figure as the import found it: a late edit is replayed against it (./replay.ts). Each other
+      // head of an aliased figure the import decided gets a frame row naming the figure, so an edit made
+      // under it is late on that figure too.
+      const before = frameBefores(state, plan.figures, plan.exportRows, alias);
+      const beyond = new Set(plan.beyond);
+      const settled = new Set(plan.settled);
+      const others = [...alias].filter(([, S]) => !beyond.has(S));
+      const frames = {
+        figures: [...plan.figures, ...others.map(([m]) => m)],
+        settled: [...plan.settled, ...others.filter(([, S]) => settled.has(S)).map(([m]) => m)],
+        before: new Map([...before, ...others.map(([m, S]): [string, FrameBefore] => [m, { ...before.get(S)!, figure: S }])]),
+      };
       const marker = importMarkerKey(SITE);
       const previous = await readFacet(tx, userId, marker);
       await applyEvent(
@@ -179,10 +191,7 @@ export function createImportRoutes(deps: ImportRoutesDeps): (router: ConnectRout
         exportDate: req.exportDate,
         version,
         markerSeq: await feedHead(tx, userId),
-        figures: plan.figures,
-        settled: plan.settled,
-        // Each figure as the import found it: a late edit is replayed against it (./replay.ts).
-        before: frameBefores(state, plan.figures, plan.exportRows, alias),
+        ...frames,
       });
       await saveBases(tx, userId, importNumber, {
         rows: plan.rowBases,

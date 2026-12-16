@@ -161,6 +161,24 @@ export async function readFrames(tx: SqlClient, userId: string, heads: readonly 
   }));
 }
 
+/**
+ * A frame row of a head an import decided as part of another figure S (./alias.ts: `before.figure`)
+ * is S's frame: the edits on that head are edits on S, and the row reads as S's (one per import).
+ */
+function onFigures(frames: readonly FrameRow[], placed: readonly Placed[]): FrameRow[] {
+  const figureOf = new Map<string, string>();
+  for (const f of frames) if (f.before?.figure !== undefined) figureOf.set(f.head, f.before.figure);
+  if (figureOf.size === 0) return [...frames];
+  for (const t of placed) t.heads = unique(t.heads.map((hd) => figureOf.get(hd) ?? hd));
+  const out = new Map<string, FrameRow>();
+  for (const f of frames) {
+    const head = figureOf.get(f.head) ?? f.head;
+    const key = `${head}\n${f.importNumber}`;
+    if (!out.has(key) || f.head === head) out.set(key, { ...f, head });
+  }
+  return [...out.values()];
+}
+
 type FacetRow = { facet_key: string; version: string; op: 'upsert' | 'delete'; payload: string };
 const toFacets = (rows: FacetRow[]) => new Map(rows.map((r): [string, Facet] => [r.facet_key, { facetKey: r.facet_key, version: r.version, op: r.op, payload: r.payload }]));
 
@@ -255,7 +273,7 @@ export function createLatePolicy(occIdKey: Uint8Array | null): HoldPolicy {
     // The late edits, by figure: an edit is late on S when its basis is before a settled frame of S.
     const framed = placed.filter((t) => t.heads.length > 0);
     const minBasis = framed.reduce((m, t) => (t.e.basisSeq < m ? t.e.basisSeq : m), BigInt(last[0]!.seq));
-    const frames = await readFrames(tx, userId, unique(framed.flatMap((t) => t.heads)), minBasis);
+    const frames = onFigures(await readFrames(tx, userId, unique(framed.flatMap((t) => t.heads)), minBasis), framed);
     const lateOn = new Map<string, Placed[]>();
     const figuresOfUnit = new Map<string, Set<string>>();
     for (const t of framed) {
@@ -454,7 +472,10 @@ async function reviseOrHold(
   if (later.length > 0) return HOLD;
   const b = frame.before;
   const ids = unique([...b.rows, ...b.rowBases].map((r) => r.id));
-  const occs = unique([...b.occs, ...occsOf(late), ...occsOf(recorded.map((r) => r.facet)), ...(await figureOccs(tx, userId, S, ids))]).sort(bytewise);
+  // The copies of S's whole figure: under S and under each other head its import decided as S (./alias.ts).
+  const current: string[] = [];
+  for (const hd of [S, ...(b.alias ?? [])]) current.push(...(await figureOccs(tx, userId, hd, hd === S ? ids : [])));
+  const occs = unique([...b.occs, ...occsOf(late), ...occsOf(recorded.map((r) => r.facet)), ...current]).sort(bytewise);
   const keys = figureKeys(S, occs, b.alias);
   const since = await editsSince(tx, userId, f.marker, [...keys, `res/mfc/${S}`], occs);
   const replayedHere = new Set(recorded.map((r) => `${r.facet.facetKey}\n${r.facet.version}`));

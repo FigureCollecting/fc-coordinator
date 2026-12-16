@@ -9,6 +9,7 @@ import { createRequire } from 'node:module';
 import { create } from '@bufbuild/protobuf';
 import { PushOutcome, SyncOp, canonicalVersion, compareVersion, type ImportMfcExportResponse, type SyncEvent } from '@figurecollecting/fc-api-contract';
 import { GetProductsResponseSchema } from '@figurecollecting/ingest-contract/read';
+import { Code, ConnectError } from '@connectrpc/connect';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { ph } from '../../src/import/placeholder.js';
 import { SpineReadClient } from '../../src/spine/spineReadClient.js';
@@ -33,12 +34,20 @@ let h: SyncApp;
 const known = new Map<string, string>();
 /** Every id the import asked the spine for, in order. */
 const asked: string[] = [];
+/** The fake spine fails every call while set; it counts every call. */
+let spineDown = false;
+let spineCalls = 0;
+/** A lookup naming one of these ids fails. */
+const downFor = new Set<string>();
 
 beforeAll(async () => {
   db = await startSyncDatabase();
   spine = await startFakeSpineRead({
     keys: new Map(),
     respondProducts: ({ request }) => {
+      spineCalls += 1;
+      if (spineDown) throw new ConnectError('down', Code.Unavailable);
+      if (request.refs.some((r) => r.ref.case === 'sourceItem' && downFor.has(r.ref.value.nativeId))) throw new ConnectError('down', Code.Unavailable);
       const ids = request.refs.map((r) => (r.ref.case === 'sourceItem' ? r.ref.value.nativeId : ''));
       if (request.pageToken === '') asked.push(...ids);
       // The spine's own shape: one record per head, every ref that named it in requestedAs.
@@ -255,6 +264,39 @@ describe('F5b removal: MFC drops a row whose placeholder the app has grouped', (
   }, 240_000);
 });
 
+describe('ruling 1: the lookup of placeholders the export dropped fails', () => {
+  it('UNAVAILABLE before anything is written, exactly as a failed lookup of the listed ids; never read as "not resolved"', async () => {
+    const u = await SyncCaller.enrol(h);
+    const [a] = ids(1, false);
+    const [hit] = ids(1, true);
+    ok(await u.importMfcExport({ csvText: mfcCsv([row(a!, { count: '2' }), row(hit!)]), exportDate: '2026-12-01' }));
+    known.set(a!, headFor(a!));
+    const { cursor } = await drain(u);
+    const occ = randomUUID();
+    ok(await u.push({ clientId: randomUUID(), events: [edit(u, `occ/${occ}/head`, { head_id: headFor(a!) }, cursor), edit(u, `occ/${occ}/status`, { status: 'owned' }, cursor)] }));
+    const { cursor: c2 } = await drain(u);
+    const runs = async () => (await db.admin.query<{ n: string }>('SELECT count(*) AS n FROM import_run WHERE user_id = $1', [u.userId])).rows[0]!.n;
+    const before = await runs();
+    // The export drops a; the lookup that asks about a fails, the listed id's own lookup does not.
+    downFor.add(a!);
+    let failed;
+    try {
+      failed = await u.importMfcExport({ csvText: mfcCsv([row(hit!)]), exportDate: '2026-12-10' });
+    } finally {
+      downFor.delete(a!);
+    }
+    expect(failed.ok).toBe(false);
+    expect(failed.ok ? '' : failed.code).toBe('unavailable');
+    expect(await runs()).toBe(before);
+    expect((await drain(u, c2)).events).toEqual([]);
+    // The spine back: the import decides a whole (B 2, app 3, MFC 0: both changed, a conflict), as the twin would.
+    const again = ok(await u.importMfcExport({ csvText: mfcCsv([row(hit!)]), exportDate: '2026-12-10' }));
+    const all = fold((await drain(u)).events);
+    expect(again.conflictsRaised).toBe(1);
+    expect(shownFigure(all, [headFor(a!), ph('mfc', a!)]).owned).toBe(3);
+  }, 240_000);
+});
+
 describe('F5c: the alias target is itself an import head (N merged into M)', () => {
   it('rows N and M decide as one figure: MFC folding N into M (M Count 2, N gone) changes nothing, as the twin', async () => {
     const run = async (twin: boolean) => {
@@ -322,7 +364,15 @@ describe('Push answers on an aliased figure: decided whole, as the twin', () => 
       choice === 'per_copy'
         ? { item: 'figure', rev: item?.rev ?? 'none', choice, copies: [{ occ: appOcc, status: 'former' }], fields: { score: 'app' } }
         : { item: 'figure', rev: item?.rev ?? 'none', choice };
-    const answered = ok(await u.push({ clientId: randomUUID(), events: [edit(u, `res/mfc/${item?.headId ?? headFor(a!)}`, body, c2)] }));
+    // The answer uses the group the import STORED in its frame: the spine is down and never asked.
+    spineDown = true;
+    const calls = spineCalls;
+    const answered = ok(
+      await u.push({ clientId: randomUUID(), events: [edit(u, `res/mfc/${item?.headId ?? headFor(a!)}`, body, c2)] }).finally(() => {
+        spineDown = false;
+      }),
+    );
+    expect(spineCalls).toBe(calls);
     await new Promise((r) => setTimeout(r, 1_100));
     const third = ok(await u.importMfcExport({ csvText: csv, exportDate: '2026-12-11' }));
     const all = fold((await drain(u)).events);
@@ -372,6 +422,57 @@ describe('Push answers on an aliased figure: decided whole, as the twin', () => 
     const P = await run(false);
     expect(R.applied).toBe(1);
     expect(P).toEqual(R);
+  }, 240_000);
+});
+
+describe('a LATE edit under the card head (made before an import it had not seen)', () => {
+  it('a copy added under R before import 2 and pushed after it: replayed against the figure, as the twin', async () => {
+    const run = async (twin: boolean) => {
+      const u = await SyncCaller.enrol(h);
+      const [a] = ids(1, twin);
+      const [hit] = ids(1, true);
+      ok(await u.importMfcExport({ csvText: mfcCsv([row(a!), row(hit!)]), exportDate: '2026-12-01' }));
+      known.set(a!, headFor(a!));
+      // The device saw the feed up to here, then went offline and added a copy under the card head.
+      const { cursor: seen } = await drain(u);
+      await new Promise((r) => setTimeout(r, 1_100));
+      // MFC Count 2: the import, not knowing the device's copy, makes one.
+      const second = ok(await u.importMfcExport({ csvText: mfcCsv([row(a!, { count: '2' }), row(hit!)]), exportDate: '2026-12-10' }));
+      const occ = randomUUID();
+      // The replay uses the group the import STORED in its frame: the spine is down and never asked.
+      spineDown = true;
+      const calls = spineCalls;
+      const late = await u.push({
+          clientId: randomUUID(),
+          events: [
+            { ...edit(u, `occ/${occ}/head`, { head_id: headFor(a!) }, seen), version: canonicalVersion({ instant: new Date(Date.now() - 1_000), counter: (counter += 1), deviceId: u.deviceId }) },
+            { ...edit(u, `occ/${occ}/status`, { status: 'owned' }, seen), version: canonicalVersion({ instant: new Date(Date.now() - 1_000), counter: (counter += 1), deviceId: u.deviceId }) },
+          ],
+        }).finally(() => {
+          spineDown = false;
+        });
+      expect(spineCalls).toBe(calls);
+      const all = fold((await drain(u)).events);
+      await new Promise((r) => setTimeout(r, 1_100));
+      const third = ok(await u.importMfcExport({ csvText: mfcCsv([row(a!, { count: '2' }), row(hit!)]), exportDate: '2026-12-11' }));
+      const after = fold((await drain(u)).events);
+      return {
+        second: counts(second),
+        outcomes: ok(late).results.map((r) => r.outcome),
+        shown: shownFigure(all, [headFor(a!), ph('mfc', a!)]),
+        third: counts(third),
+        afterThird: shownFigure(after, [headFor(a!), ph('mfc', a!)]),
+      };
+    };
+    const R = await run(true);
+    const P = await run(false);
+    console.log('LATE twin', JSON.stringify(R));
+    console.log('LATE ph  ', JSON.stringify(P));
+    expect.soft(P.second).toEqual(R.second);
+    expect.soft(P.outcomes).toEqual(R.outcomes);
+    expect.soft(P.shown, 'copies after the late push').toEqual(R.shown);
+    expect.soft(P.third).toEqual(R.third);
+    expect.soft(P.afterThird, 'copies after the next import').toEqual(R.afterThird);
   }, 240_000);
 });
 

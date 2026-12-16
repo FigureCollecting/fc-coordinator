@@ -7,7 +7,7 @@ import { aliasOf, aliasState, membersOf } from './alias.js';
 import { importOccId } from './occ.js';
 import { ph } from './placeholder.js';
 import { planImport, type ImportState, type Row } from './plan.js';
-import { decideAgain, figureKeys, frameBefores, sameDecision } from './replay.js';
+import { decideAgain, figureKeys, frameBefores, sameDecision, type FrameBefore } from './replay.js';
 
 const USER = '1d2e3f40-5a6b-4c7d-8e9f-0a1b2c3d4e5f';
 const KEY = Buffer.alloc(32, 9);
@@ -231,5 +231,17 @@ describe('the late-edit replay decides an aliased figure as the import did', () 
   it('no alias: the frame has no alias key', () => {
     const made = planImport(input);
     expect(frameBefores(st, made.figures, made.exportRows).get(P)!).not.toHaveProperty('alias');
+  });
+
+  it('a frame stored before this change (no alias key, through jsonb) replays exactly as the import then decided, though copies under R exist now', () => {
+    // What 9c06055 wrote: the un-aliased decision and its frame, as import_frame.before holds it.
+    const then = planImport(input);
+    const stored = JSON.parse(JSON.stringify(frameBefores(st, then.figures, then.exportRows).get(P)!)) as FrameBefore;
+    expect(Object.keys(stored)).not.toContain('alias');
+    const pre = new Map([...st.facets].filter(([k]) => figureKeys(P, stored.occs, stored.alias).includes(k)));
+    const again = decideAgain({ importNumber: 2, exportDate: '2026-10-10', before: stored }, P, pre, [], occ);
+    // The stored group (none) decides, never what the heads mean now: the replay is the decision as it was.
+    expect(sameDecision(again, then)).toBe(true);
+    expect(sameDecision(again, planImport({ ...input, alias }))).toBe(false);
   });
 });
