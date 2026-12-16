@@ -592,6 +592,52 @@ describe('a LATE edit whose import ran before the spine learned N (the frame hol
   }, 240_000);
 });
 
+describe('KNOWN LIMIT, for U3 to flip: a late edit under the card head, late for an import that ran before the spine learned N', () => {
+  // Twin differential seed 424 (FIX1.md). The import's frames hold no group (N unknown then); the device
+  // got card R after the learn while its feed basis is older than that import. The twin replays the edit
+  // against R's frame; the placeholder member's edit is placed by LWW. This test RECORDS today's behaviour:
+  // once U3 records the spine's known ids, flip `todayDiffers` to false and the twin must be equal.
+  const todayDiffers = true;
+  it('U3-FLIP: the copy added under R is placed by time, not replayed; one copy status can differ from the twin', async () => {
+    const run = async (twin: boolean) => {
+      const u = await SyncCaller.enrol(h);
+      const [a] = ids(1, twin);
+      const [hit] = ids(1, true);
+      ok(await u.importMfcExport({ csvText: mfcCsv([row(a!), row(hit!)]), exportDate: '2026-12-01' }));
+      const { cursor: seen } = await drain(u);
+      await new Promise((r) => setTimeout(r, 1_100));
+      // Import 2 (MFC Count 2) runs while the spine still does not know a: it makes the second copy.
+      const second = ok(await u.importMfcExport({ csvText: mfcCsv([row(a!, { count: '2' }), row(hit!)]), exportDate: '2026-12-10' }));
+      // The spine learns a; the device fetches card R, but its feed is still at `seen`; it adds a copy under R.
+      known.set(a!, headFor(a!));
+      const occ = randomUUID();
+      const stamp = () => canonicalVersion({ instant: new Date(Date.now() - 1_000), counter: (counter += 1), deviceId: u.deviceId });
+      const late = ok(
+        await u.push({
+          clientId: randomUUID(),
+          events: [
+            { ...edit(u, `occ/${occ}/head`, { head_id: headFor(a!) }, seen), version: stamp() },
+            { ...edit(u, `occ/${occ}/status`, { status: 'owned' }, seen), version: stamp() },
+          ],
+        }),
+      );
+      const shown = shownFigure(fold((await drain(u)).events), [headFor(a!), ph('mfc', a!)]);
+      return { second: counts(second), outcomes: late.results.map((r) => r.outcome), shown };
+    };
+    const R = await run(true);
+    const P = await run(false);
+    // The twin: the import's second copy is withdrawn by the replay (the device's copy counts): 2 owned.
+    expect(R.shown.owned).toBe(2);
+    expect(P.second).toEqual(R.second);
+    if (todayDiffers) {
+      // Today: placed by LWW next to the import's copy: 3 owned.
+      expect(P.shown.owned).toBe(3);
+    } else {
+      expect(P).toEqual(R);
+    }
+  }, 240_000);
+});
+
 const phRef = (id: string) => ({ ref: { case: 'headId' as const, value: ph('mfc', id) } });
 const demandRows = async () =>
   (await db.admin.query<{ r: string }>(`SELECT row_to_json(d)::text AS r FROM mfc_demand d ORDER BY mfc_id`)).rows.map((x) => x.r);
