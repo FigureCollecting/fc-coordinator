@@ -551,7 +551,11 @@ async function moveBases(tx: SqlClient, userId: string, S: string, importNumber:
 
   const kept = new Map<string, KeptCopy>(b.kept);
   for (const occ of [...keptEndedBy(kept, placed), ...again.keptGone]) kept.delete(occ);
-  const { rows: keptNow } = await tx.query<{ occ_id: string }>('SELECT occ_id FROM import_kept_copy WHERE user_id = $1 AND head_id = $2', [userId, S]);
+  // The keeps of S's whole figure: one recorded under another head of it (./alias.ts) ends here too.
+  const { rows: keptNow } = await tx.query<{ occ_id: string }>('SELECT occ_id FROM import_kept_copy WHERE user_id = $1 AND head_id = ANY($2::uuid[])', [
+    userId,
+    [S, ...(b.alias ?? [])],
+  ]);
 
   await saveBases(tx, userId, importNumber, {
     rows: [...rows.values()].filter((r) => now.get(r.id) !== stable(r)),

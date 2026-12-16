@@ -315,18 +315,56 @@ describe('F5c: the alias target is itself an import head (N merged into M)', () 
       // MFC folds N into M: M Count 2, N gone.
       const folded = ok(await u.importMfcExport({ csvText: mfcCsv([row(m!, { count: '2', score: '6/10' }), row(stay!)]), exportDate: '2026-12-10' }));
       const all = fold((await drain(u)).events);
+      // Which head the import decided the figure under (S), and which head it framed as S's.
+      const { rows: frames } = await db.admin.query<{ head: string; alias: string[] | null; figure: string | null }>(
+        "SELECT head_id::text AS head, before->'alias' AS alias, before->>'figure' AS figure FROM import_frame WHERE user_id = $1 AND import_number = 2 ORDER BY head_id",
+        [u.userId],
+      );
       return {
         same: counts(same),
         folded: counts(folded),
         fig: shownFigure(all, [headFor(m!), ph('mfc', n!)]),
+        frames: frames.filter((f) => f.head !== ph('mfc', stay!)),
+        m: m!,
+        n: n!,
       };
     };
     const R = await run(true);
     const P = await run(false);
     expect(R.fig).toMatchObject({ owned: 2, score: 6 });
+    // S is R (the real head is itself an import head), ph(N) is framed as R's: not the least ph.
+    expect(P.frames).toEqual(
+      [
+        { head: headFor(P.m), alias: [ph('mfc', P.n)], figure: null },
+        { head: ph('mfc', P.n), alias: [ph('mfc', P.n)], figure: headFor(P.m) },
+      ].sort((x, y) => (x.head < y.head ? -1 : 1)),
+    );
     expect.soft(P.same).toEqual(R.same);
     expect.soft(P.fig).toEqual(R.fig);
     expect.soft(P.folded).toEqual(R.folded);
+  }, 240_000);
+});
+
+describe("F5c: the merged figure's field base", () => {
+  it("R's own base states no score, ph(N)'s states 6: the member's 9 under R is their own change, no conflict, as the twin", async () => {
+    const run = async (twin: boolean) => {
+      const u = await SyncCaller.enrol(h);
+      const [m] = ids(1, true);
+      const [n] = ids(1, false);
+      if (twin) known.set(n!, headFor(m!));
+      ok(await u.importMfcExport({ csvText: mfcCsv([row(m!), row(n!, { score: '6/10' })]), exportDate: '2026-12-01' }));
+      known.set(n!, headFor(m!));
+      const { cursor } = await drain(u);
+      ok(await u.push({ clientId: randomUUID(), events: [edit(u, `uf/${headFor(m!)}/score`, { score: 9 }, cursor)] }));
+      await new Promise((r) => setTimeout(r, 1_100));
+      const same = ok(await u.importMfcExport({ csvText: mfcCsv([row(m!), row(n!, { score: '6/10' })]), exportDate: '2026-12-05' }));
+      const all = fold((await drain(u)).events);
+      return { same: counts(same), fig: shownFigure(all, [headFor(m!), ph('mfc', n!)]) };
+    };
+    const R = await run(true);
+    const P = await run(false);
+    expect(R).toMatchObject({ same: { conflictsRaised: 0 }, fig: { score: 9 } });
+    expect(P).toEqual(R);
   }, 240_000);
 });
 
@@ -364,15 +402,8 @@ describe('Push answers on an aliased figure: decided whole, as the twin', () => 
       choice === 'per_copy'
         ? { item: 'figure', rev: item?.rev ?? 'none', choice, copies: [{ occ: appOcc, status: 'former' }], fields: { score: 'app' } }
         : { item: 'figure', rev: item?.rev ?? 'none', choice };
-    // The answer uses the group the import STORED in its frame: the spine is down and never asked.
-    spineDown = true;
-    const calls = spineCalls;
-    const answered = ok(
-      await u.push({ clientId: randomUUID(), events: [edit(u, `res/mfc/${item?.headId ?? headFor(a!)}`, body, c2)] }).finally(() => {
-        spineDown = false;
-      }),
-    );
-    expect(spineCalls).toBe(calls);
+    // The answer asks the spine afresh about the placeholder's id (placeholder-answers.test.ts A7: refused while it is down).
+    const answered = ok(await u.push({ clientId: randomUUID(), events: [edit(u, `res/mfc/${item?.headId ?? headFor(a!)}`, body, c2)] }));
     await new Promise((r) => setTimeout(r, 1_100));
     const third = ok(await u.importMfcExport({ csvText: csv, exportDate: '2026-12-11' }));
     const all = fold((await drain(u)).events);
@@ -473,6 +504,44 @@ describe('a LATE edit under the card head (made before an import it had not seen
     expect.soft(P.shown, 'copies after the late push').toEqual(R.shown);
     expect.soft(P.third).toEqual(R.third);
     expect.soft(P.afterThird, 'copies after the next import').toEqual(R.afterThird);
+  }, 240_000);
+});
+
+describe('a LATE edit whose import ran before the spine learned N (the frame holds no group)', () => {
+  it('a copy added offline before import 2 and pushed after the learn: on the head the device had, replayed as the twin', async () => {
+    const run = async (twin: boolean) => {
+      const u = await SyncCaller.enrol(h);
+      const [a] = ids(1, twin);
+      const [hit] = ids(1, true);
+      ok(await u.importMfcExport({ csvText: mfcCsv([row(a!), row(hit!)]), exportDate: '2026-12-01' }));
+      // The device saw ph(a) (the twin: R) and went offline; before import 2 the spine knew nothing of a.
+      const { cursor: seen } = await drain(u);
+      await new Promise((r) => setTimeout(r, 1_100));
+      const second = ok(await u.importMfcExport({ csvText: mfcCsv([row(a!, { count: '2' }), row(hit!)]), exportDate: '2026-12-10' }));
+      // Then the spine learns a; then the device's offline copy arrives, late for import 2.
+      known.set(a!, headFor(a!));
+      const head = twin ? headFor(a!) : ph('mfc', a!);
+      const occ = randomUUID();
+      const stamp = () => canonicalVersion({ instant: new Date(Date.now() - 1_000), counter: (counter += 1), deviceId: u.deviceId });
+      const late = ok(
+        await u.push({
+          clientId: randomUUID(),
+          events: [
+            { ...edit(u, `occ/${occ}/head`, { head_id: head }, seen), version: stamp() },
+            { ...edit(u, `occ/${occ}/status`, { status: 'owned' }, seen), version: stamp() },
+          ],
+        }),
+      );
+      const shown = shownFigure(fold((await drain(u)).events), [headFor(a!), ph('mfc', a!)]);
+      await new Promise((r) => setTimeout(r, 1_100));
+      const third = ok(await u.importMfcExport({ csvText: mfcCsv([row(a!, { count: '2' }), row(hit!)]), exportDate: '2026-12-11' }));
+      const afterThird = shownFigure(fold((await drain(u)).events), [headFor(a!), ph('mfc', a!)]);
+      return { second: counts(second), outcomes: late.results.map((r) => r.outcome), shown, third: counts(third), afterThird };
+    };
+    const R = await run(true);
+    const P = await run(false);
+    expect(R.shown.owned).toBe(2);
+    expect(P).toEqual(R);
   }, 240_000);
 });
 

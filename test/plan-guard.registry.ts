@@ -117,7 +117,7 @@ export const REGISTRY: GuardEntry[] = [
   write('holds.recordRevision', /^INSERT INTO import_revision /),
   read('holds.moveBases.rows', /^SELECT mfc_id, head_id, kind, count, fields FROM import_row_base WHERE user_id = \$1 AND \(head_id = \$2 OR mfc_id = ANY\(\$3::text\[\]\)\)$/),
   read('holds.moveBases.copies', /^SELECT occ_id FROM import_copy_base WHERE user_id = \$1 AND occ_id = ANY\(\$2::uuid\[\]\)$/),
-  read('holds.moveBases.kept', /^SELECT occ_id FROM import_kept_copy WHERE user_id = \$1 AND head_id = \$2$/),
+  read('holds.moveBases.kept', /^SELECT occ_id FROM import_kept_copy WHERE user_id = \$1 AND head_id = ANY\(\$2::uuid\[\]\)$/),
 
   // ── answers (src/import/answers.ts) ─────────────────────────────────────────────────────────
   read('answers.itemSide', /^SELECT side FROM import_figure_item WHERE user_id = \$1 AND head_id = \$2$/),

@@ -3,7 +3,7 @@
 // (frameBefores + decideAgain carry the alias).
 import { describe, expect, it } from 'vitest';
 import type { Facet } from '../sync/store.js';
-import { aliasOf, aliasState, membersOf } from './alias.js';
+import { aliasOf, aliasState, heldPlaceholders, membersOf } from './alias.js';
 import { importOccId } from './occ.js';
 import { ph } from './placeholder.js';
 import { planImport, type ImportState, type Row } from './plan.js';
@@ -66,8 +66,41 @@ describe('aliasOf: which heads are one figure', () => {
     expect(membersOf(alias)).toEqual(new Map([[least, [R1, other].sort()]]));
   });
 
+  it('a row naming R joins ph(N) only when the member holds something under ph(N) (B1: dropped, re-listed after the learn)', () => {
+    const p = ph('mfc', n);
+    expect([...aliasOf([row(n, R1)], new Map(), new Map([[n, R1]]), new Set([p]))]).toEqual([[p, R1]]);
+    expect(aliasOf([row(n, R1)], new Map(), new Map([[n, R1]]), new Set()).size).toBe(0);
+    // An id no placeholder can name never groups.
+    expect(aliasOf([row('0123', R1)], new Map(), new Map([['0123', R1]]), new Set([p])).size).toBe(0);
+  });
+
   it('a row base for a dropped row counts: its ph aliases its R', () => {
     expect([...aliasOf([], new Map([[n, row(n, ph('mfc', n))]]), new Map([[n, R2]]))]).toEqual([[R2, ph('mfc', n)]]);
+  });
+});
+
+describe('heldPlaceholders: every placeholder head the member holds anything under', () => {
+  it('copy heads (live only), copy bases, figure values, items and change entries, field bases, row bases, keeps; never a real head', () => {
+    const [p1, p2, p3, p4, p5, p6, p7, p8, p9] = ['1', '2', '3', '4', '5', '6', '7', '8', '9'].map((id) => ph('mfc', id));
+    const st = state(
+      [
+        ...copy('o1', p1!),
+        ...copy('o0', R1),
+        gone('occ/o2/head'),
+        up(`uf/${p2}/score`, { score: 1 }),
+        up(`imp/mfc/figure/${p3}`, { rev: 'r' }),
+        gone(`imp/mfc/change/${p4}`),
+        up('imp/mfc/import', { import: 1 }),
+      ],
+      {
+        rowBases: new Map([['5', row('5', p5!)], ['6', row('6', R2)]]),
+        copyBases: new Map([['o6', { head: p6!, kind: 'owned', removed: false }]]),
+        fieldBases: new Map([[p7!, new Map()]]),
+        items: new Map([[p8!, { head: p8!, rev: 'r', raised: 1, side: '{}', comps: { counts: 'x', score: 'x', note: 'x', wishability: 'x', details: {} } }]]),
+        kept: new Map([['o9', { head: p9!, kind: 'owned' }]]),
+      },
+    );
+    expect([...heldPlaceholders(st)].sort()).toEqual([p1, p2, p3, p4, p5, p6, p7, p8, p9].sort());
   });
 });
 
