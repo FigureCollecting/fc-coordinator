@@ -8,7 +8,7 @@ import { Code, ConnectError } from '@connectrpc/connect';
 import type { ImportMfcExportResponse } from '@figurecollecting/fc-api-contract';
 import { GetProductsResponseSchema } from '@figurecollecting/ingest-contract/read';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { DEMAND_DAILY_QUOTA, demandIds, recordDemand } from '../../src/import/demand.js';
+import { DEMAND_DAILY_QUOTA, recordDemand } from '../../src/import/demand.js';
 import { SpineReadClient } from '../../src/spine/spineReadClient.js';
 import { transaction } from '../../src/sync/store.js';
 import { startFakeSpineRead, type FakeSpineRead } from '../helpers/fakeSpineRead.js';
@@ -135,16 +135,22 @@ describe('the demand tables', () => {
   });
 });
 
-describe('demandIds', () => {
-  const r = (id: string | null, reason: string) => ({ row: { id }, reason });
-  it('takes no_product ids with no row base and on the dispatchable shape, in export line order', () => {
-    const bases = new Map([['5', {}]]);
-    expect(
-      demandIds(
-        [r('9', 'no_product'), r('5', 'no_product'), r('7', 'invalid_count'), r(null, 'invalid_id'), r('12345678901234567', 'no_product'), r('3', 'no_product'), r('8', 'duplicate_id')],
-        bases,
-      ),
-    ).toEqual(['9', '3']);
+describe('recordDemand', () => {
+  it('drops every id off the dispatchable shape and records the rest', async () => {
+    const m = await SyncCaller.enrol(h);
+    const [x, y] = ids(2, true);
+    const added = await transaction(db.app, (tx) => recordDemand(tx, m.userId, [x!, '12345678901234567', '0123', '1e5', '１２３', '', y!]));
+    expect(added).toBe(2);
+    expect(await demandHas([x!, y!, '12345678901234567', '123', '0123'])).toEqual(sorted([x!, y!]));
+    expect(await quota(m.userId)).toEqual([{ day: expect.any(String), released: 2 }]);
+  });
+
+  it('nothing to record writes no quota row, unless the day is to be marked', async () => {
+    const m = await SyncCaller.enrol(h);
+    expect(await transaction(db.app, (tx) => recordDemand(tx, m.userId, ['12345678901234567']))).toBe(0);
+    expect(await quota(m.userId)).toEqual([]);
+    expect(await transaction(db.app, (tx) => recordDemand(tx, m.userId, [], '2026-12-01', true))).toBe(0);
+    expect(await quota(m.userId)).toEqual([{ day: '2026-12-01', released: 0 }]);
   });
 });
 
@@ -161,10 +167,8 @@ describe('an import with misses', () => {
     first = ok(await a.importMfcExport({ csvText: mfcCsv(rows), exportDate: EXPORT_DATE }));
   });
 
-  it('answers as it always has: 7 resolved, 41 unresolved no_product rows in line order', () => {
-    expect(first).toMatchObject({ resolved: 7, added: 7, occurrencesAdded: 7, importNumber: 1, conflictsPending: 0, review: [], applied: [] });
-    expect(first.unresolved.map((u) => [u.mfcId, u.reason])).toEqual(rows.filter((r) => unknown.has(r.id)).map((r) => [r.id, 'no_product']));
-    expect(first.unresolved.map((u) => u.line)).toEqual(rows.flatMap((r, i) => (unknown.has(r.id) ? [i + 2] : [])));
+  it('answers 7 resolved and imports all 48, the 41 misses as placeholders: none unresolved', () => {
+    expect(first).toMatchObject({ resolved: 7, added: 48, occurrencesAdded: 48, importNumber: 1, conflictsPending: 0, review: [], applied: [], unresolved: [] });
   });
 
   it('records the 41 misses, pending, once each, and none of the resolved ids', async () => {
@@ -185,7 +189,7 @@ describe('an import with misses', () => {
     await db.admin.query("UPDATE mfc_demand SET dispatches = 1, dispatched_at = now() - interval '1 hour', state = 'dispatched' WHERE mfc_id = $1", [misses[0]]);
     const before = await demandRows();
     const again = ok(await a.importMfcExport({ csvText: mfcCsv(rows), exportDate: EXPORT_DATE }));
-    expect(again.unresolved).toHaveLength(41);
+    expect(again).toMatchObject({ unresolved: [], facetsWritten: 1 });
     const after = await demandRows();
     expect(after).toEqual(before);
     expect(await quota(a.userId)).toEqual([{ day: expect.any(String), released: 41 }]);
@@ -211,7 +215,7 @@ describe('an import with misses', () => {
     const b = await SyncCaller.enrol(h);
     const own = ids(2, true);
     const res = ok(await b.importMfcExport({ csvText: mfcCsv([row(misses[3]!), row(misses[4]!, 'Wished'), ...own.map((id) => row(id))]), exportDate: EXPORT_DATE }));
-    expect(res.unresolved).toHaveLength(4);
+    expect(res).toMatchObject({ unresolved: [], added: 4 });
     const { rows: n } = await db.admin.query<{ n: string }>('SELECT count(*) AS n FROM mfc_demand WHERE mfc_id = ANY($1::text[])', [[misses[3], misses[4]]]);
     expect(Number(n[0]!.n)).toBe(2);
     expect(await demandHas(own)).toEqual(sorted(own));
@@ -233,9 +237,12 @@ describe('an import with misses', () => {
     const d = await SyncCaller.enrol(h);
     const long = '12345678901234567';
     unknown.add(long);
+    // A 0-led cell is its canonical id: a placeholder like any miss, already asked for by member a.
     const res = ok(await d.importMfcExport({ csvText: mfcCsv([row(long), row('0' + misses[5]!)]), exportDate: EXPORT_DATE }));
-    expect(res.unresolved.map((u) => u.reason)).toEqual(['no_product', 'no_product']);
+    expect(res.unresolved.map((u) => [u.mfcId, u.reason])).toEqual([[long, 'no_product']]);
+    expect(res.added).toBe(1);
     expect(await demandHas([long])).toEqual([]);
+    expect(await quota(d.userId)).toEqual([]);
   });
 
   it('holds no instant an import also stamps: no mfc_demand value joins to an import_run or feed_event created_at', async () => {
@@ -287,8 +294,7 @@ describe('the daily quota', () => {
     const misses = ids(4_500, true);
     const rows = [...misses.slice(0, 2_000), ...known, ...misses.slice(2_000)].map((id) => row(id));
     const res = ok(await m.importMfcExport({ csvText: mfcCsv(rows), exportDate: EXPORT_DATE }));
-    expect(res).toMatchObject({ resolved: 500, added: 500 });
-    expect(res.unresolved).toHaveLength(4_500);
+    expect(res).toMatchObject({ resolved: 500, added: 5_000, unresolved: [] });
     expect(await demandHas(misses)).toEqual(sorted(misses.slice(0, 500)));
     expect(await quota(m.userId)).toEqual([{ day: expect.any(String), released: 500 }]);
 
@@ -312,8 +318,7 @@ describe('the daily quota', () => {
   it('recordDemand called directly: 4,500 offered ids, the first 500 recorded in one pass', async () => {
     const m = await SyncCaller.enrol(h);
     const misses = ids(4_500, true);
-    const unresolved = misses.map((id) => ({ row: { id }, reason: 'no_product' }));
-    await transaction(db.app, (tx) => recordDemand(tx, m.userId, unresolved, new Map()));
+    await transaction(db.app, (tx) => recordDemand(tx, m.userId, misses));
     expect(await demandHas(misses)).toEqual(sorted(misses.slice(0, 500)));
     expect(await quota(m.userId)).toEqual([{ day: expect.any(String), released: DEMAND_DAILY_QUOTA }]);
   });
@@ -335,7 +340,7 @@ describe('the UTC day, whatever the session time zone', () => {
       const { local, utc } = rows[0]!;
       expect(local).not.toBe(utc);
       await client.query('BEGIN');
-      await recordDemand(client, m.userId, misses.map((id) => ({ row: { id }, reason: 'no_product' })), new Map());
+      await recordDemand(client, m.userId, misses);
       await client.query('COMMIT');
       expect(await quota(m.userId)).toEqual([{ day: utc, released: 3 }]);
       const mine = (await demandRows()).filter((d) => misses.includes(d.mfc_id));

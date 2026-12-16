@@ -1,6 +1,7 @@
 // The rows of an MFC export (import.proto ROWS), found by header because MFC lets the user choose
-// the columns. ID and Status are required; Count, Score, Wishability and Note are read when
-// present; every other column (Title, the two Price columns, Shop, the dates) is ignored. A row
+// the columns. ID and Status are required; Count, Score, Wishability, Note and Title (a placeholder's
+// label, ./placeholder.ts) are read when present; every other column (the two Price columns, Shop,
+// the dates) is ignored. A row
 // gets the first of the reasons the export alone can give (invalid_id, duplicate_id,
 // invalid_count, count_over_99); no_product is the spine's to give.
 import { canonicalMfcId } from '@figurecollecting/fc-api-contract';
@@ -23,6 +24,8 @@ export interface ExportRow {
   count: number | null;
   /** The figure values the row states: a blank cell states none. */
   fields: FieldValues;
+  /** The Title cell as the export has it; absent when the export has no Title column. Never logged. */
+  title?: string;
   reason?: ExportReason;
 }
 
@@ -59,7 +62,7 @@ export function readExport(text: string): ExportRow[] {
   };
   const idAt = required('ID');
   const statusAt = required('Status');
-  const [countAt, scoreAt, wishAt, noteAt] = ['Count', 'Score', 'Wishability', 'Note'].map(column) as [number, number, number, number];
+  const [countAt, scoreAt, wishAt, noteAt, titleAt] = ['Count', 'Score', 'Wishability', 'Note', 'Title'].map(column) as [number, number, number, number, number];
 
   const seen = new Set<string>();
   return records.slice(1).map(({ line, fields: cells }) => {
@@ -87,7 +90,7 @@ export function readExport(text: string): ExportRow[] {
       else if (count > 99) reason = 'count_over_99';
       seen.add(id);
     }
-    return { line, rawId, rawStatus, id, kind, count, fields, ...(reason !== undefined ? { reason } : {}) };
+    return { line, rawId, rawStatus, id, kind, count, fields, ...(titleAt >= 0 ? { title: cell(titleAt) } : {}), ...(reason !== undefined ? { reason } : {}) };
   });
 }
 
