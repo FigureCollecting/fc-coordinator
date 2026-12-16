@@ -98,7 +98,8 @@ describe('migrations — applied by scripts/migrate.sh against a real Postgres',
     });
 
   beforeAll(async () => {
-    pg = await new PostgreSqlContainer('postgres:17-alpine')      .withDatabase('bootstrap')
+    pg = await new PostgreSqlContainer('postgres:17-alpine')
+      .withDatabase('bootstrap')
       .withUsername('postgres')
       .withPassword('postgres')
       .withCopyDirectoriesToContainer([
