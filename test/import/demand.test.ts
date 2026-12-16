@@ -57,9 +57,7 @@ beforeAll(async () => {
     undefined,
     undefined,
     undefined,
-    // The production bound (IMPORT_LOCK_TIMEOUT_MS): every miss is now written as a placeholder, so a
-    // wait behind another member's shared demand row lasts through a larger commit than it used to.
-    { import: { db: db.app, spineRead: new SpineReadClient(spine.baseUrl), occIdKey: KEY, lockTimeoutMs: 5_000 } },
+    { import: { db: db.app, spineRead: new SpineReadClient(spine.baseUrl), occIdKey: KEY, lockTimeoutMs: 2_000 } },
     (line) => logLines.push(line),
   );
 }, 240_000);
