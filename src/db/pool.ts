@@ -74,8 +74,14 @@ export function describeTarget(env: Env = process.env): string {
 export function createCoordinatorPool(overrides: pg.PoolConfig = {}, env: Env = process.env): pg.Pool {
   const pool = new pg.Pool({ ...poolConfigFromEnv(env), ...overrides });
   // An IDLE pooled connection dropping emits 'error' on the pool; absorb it so
-  // it cannot crash the process. Checked-out clients surface per query.
+  // it cannot crash the process.
   pool.on('error', () => {});
+  // A CHECKED-OUT one emits 'error' on its client, where pg-pool leaves no
+  // listener, and an unheard 'error' ends the process (a database switchover
+  // mid-transaction would). Its statements still reject, and the pool drops it.
+  pool.on('connect', (client) => {
+    client.on('error', () => {});
+  });
   return pool;
 }
 
