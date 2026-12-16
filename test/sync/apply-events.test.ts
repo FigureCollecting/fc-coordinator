@@ -153,6 +153,24 @@ describe('applyEvents: the same feed and state as the per-event loop', () => {
     expect(mine.feed.map((r) => r.facet_key)).toEqual(events.map((e) => e.facetKey));
   });
 
+  it('P9: hands the numbers out sorted, whatever order the sequence query returns them in', async () => {
+    // Postgres does not promise the row order of nextval over generate_series; a reply in reverse
+    // order must still give the given order ascending seqs.
+    const u = await user();
+    const events = Array.from({ length: 30 }, (_, i) => ev(`uf/${String(i).padStart(2, '0')}/note`, i));
+    await transaction(db.app, async (tx) => {
+      await lockUser(tx, u);
+      const reversing = {
+        query: async (text: string, values?: unknown[]) => {
+          const res = await tx.query(text, values);
+          return text.includes("nextval('feed_event_seq')") ? { ...res, rows: [...res.rows].reverse() } : res;
+        },
+      } as unknown as typeof tx;
+      return applyEvents(reversing, u, events, new FeedTransaction(), 8);
+    });
+    expect((await dump(u)).feed.map((r) => r.facet_key)).toEqual(events.map((e) => e.facetKey));
+  });
+
   it('refuses an account preference: its replaced value must be erased, which only applyEvent does', async () => {
     const u = await user();
     await expect(write(u, [ev('uf/a/note', 1), ev(accountPrefKey('theme'), 2)], 'batch')).rejects.toThrow(/account preference/);

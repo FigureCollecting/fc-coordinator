@@ -201,27 +201,36 @@ export async function applyEvents(tx: SqlClient, userId: string, events: readonl
     .sort(bySeq)
     .map(String);
   const opens = written.map((_, i) => i === 0 && feed.opens());
+  // facet_state takes each key's last event only, once (a key twice in one statement would be 21000).
+  const last = new Map(written.map((e, i) => [e.facetKey, i]));
+  const final = written.map((e, i) => last.get(e.facetKey) === i);
+  // One statement a chunk writes its feed events and the state of the keys whose last event it holds,
+  // so each payload crosses the wire once. The state's reference to its event is checked at the end of
+  // the statement, after the CTE's insert, as in applyEvent.
   for (let at = 0; at < written.length; at += chunk) {
     const part = written.slice(at, at + chunk);
     await tx.query(
-      `INSERT INTO feed_event (seq, user_id, facet_key, version, op, payload, opens_txn)
-       SELECT e.seq, $1, e.facet_key, e.version, e.op, e.payload, e.opens_txn
-         FROM unnest($2::bigint[], $3::text[], $4::text[], $5::text[], $6::text[], $7::boolean[]) AS e(seq, facet_key, version, op, payload, opens_txn)`,
-      [userId, seqs.slice(at, at + chunk), part.map((e) => e.facetKey), part.map((e) => e.version), part.map((e) => e.op), part.map((e) => e.payload), opens.slice(at, at + chunk)],
-    );
-  }
-  // facet_state: each key's last event, once (a key twice in one statement would be 21000).
-  const last = new Map(written.map((e, i) => [e.facetKey, i]));
-  const finals = [...last.values()].sort((a, b) => a - b);
-  for (let at = 0; at < finals.length; at += chunk) {
-    const part = finals.slice(at, at + chunk);
-    await tx.query(
-      `INSERT INTO facet_state (user_id, facet_key, version, op, payload, seq)
-       SELECT $1, s.facet_key, s.version, s.op, s.payload, s.seq
-         FROM unnest($2::text[], $3::text[], $4::text[], $5::text[], $6::bigint[]) AS s(facet_key, version, op, payload, seq)
+      `WITH e AS (
+         SELECT * FROM unnest($2::bigint[], $3::text[], $4::text[], $5::text[], $6::text[], $7::boolean[], $8::boolean[])
+           AS e(seq, facet_key, version, op, payload, opens_txn, final)
+       ), fed AS (
+         INSERT INTO feed_event (seq, user_id, facet_key, version, op, payload, opens_txn)
+         SELECT e.seq, $1, e.facet_key, e.version, e.op, e.payload, e.opens_txn FROM e
+       )
+       INSERT INTO facet_state (user_id, facet_key, version, op, payload, seq)
+       SELECT $1, e.facet_key, e.version, e.op, e.payload, e.seq FROM e WHERE e.final
        ON CONFLICT (user_id, facet_key) DO UPDATE
          SET version = EXCLUDED.version, op = EXCLUDED.op, payload = EXCLUDED.payload, seq = EXCLUDED.seq`,
-      [userId, part.map((i) => written[i]!.facetKey), part.map((i) => written[i]!.version), part.map((i) => written[i]!.op), part.map((i) => written[i]!.payload), part.map((i) => seqs[i]!)],
+      [
+        userId,
+        seqs.slice(at, at + chunk),
+        part.map((e) => e.facetKey),
+        part.map((e) => e.version),
+        part.map((e) => e.op),
+        part.map((e) => e.payload),
+        opens.slice(at, at + chunk),
+        final.slice(at, at + chunk),
+      ],
     );
   }
   return written.length;
