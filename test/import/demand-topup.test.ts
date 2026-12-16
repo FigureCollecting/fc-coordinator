@@ -9,7 +9,7 @@ import { create } from '@bufbuild/protobuf';
 import { Code, ConnectError } from '@connectrpc/connect';
 import { PushOutcome, SyncOp, canonicalVersion } from '@figurecollecting/fc-api-contract';
 import { GetProductsResponseSchema } from '@figurecollecting/ingest-contract/read';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { DEMAND_DAILY_QUOTA } from '../../src/import/demand.js';
 import { DISPATCH_LOCK_KEY, dispatchDemand } from '../../src/import/demand-dispatch.js';
 import {
@@ -44,6 +44,9 @@ let spineRead: SpineReadClient;
 /** Ids the fake spine resolves. */
 const known = new Set<string>();
 let spineDelayMs = 0;
+/** Lookups naming one of these ids take spineDelayMs, and call onSlow when they begin. */
+let slowIds = new Set<string>();
+let onSlow: () => void = () => {};
 let spineDown = false;
 let spineCalls = 0;
 
@@ -54,8 +57,11 @@ beforeAll(async () => {
     respondProducts: async ({ request }) => {
       spineCalls += 1;
       if (spineDown) throw new ConnectError('down', Code.Unavailable);
-      if (spineDelayMs > 0) await new Promise((r) => setTimeout(r, spineDelayMs));
       const ids = request.refs.map((r) => (r.ref.case === 'sourceItem' ? r.ref.value.nativeId : ''));
+      if (ids.some((id) => slowIds.has(id))) {
+        onSlow();
+        await new Promise((r) => setTimeout(r, spineDelayMs));
+      }
       const hits = ids.filter((i) => known.has(i));
       return create(GetProductsResponseSchema, {
         productsJson: JSON.stringify({
@@ -286,19 +292,24 @@ describe('F15: the sweep and the member\'s own writes', () => {
     const misses = ids(3);
     ok(await m.importMfcExport({ csvText: csv(misses), exportDate: '2026-12-01' }));
     await db.admin.query('DELETE FROM mfc_demand WHERE mfc_id = ANY($1::text[])', [misses]);
-    spineDelayMs = 2_000;
+    // Only this member's lookup is slow, and the Push starts once it has begun.
+    spineDelayMs = 4_000;
+    slowIds = new Set(misses);
+    const lookupBegun = new Promise<void>((r) => (onSlow = r));
     try {
       const sweeping = sweepAll(await utcDay(1));
-      await new Promise((r) => setTimeout(r, 300));
+      await lookupBegun;
       const t0 = Date.now();
       const version = canonicalVersion({ instant: new Date(), counter: 1, deviceId: m.deviceId });
       const res = ok(await m.push({ clientId: randomUUID(), events: [{ facetKey: `uf/${ph('mfc', misses[0]!)}/score`, version, op: SyncOp.UPSERT, payload: JSON.stringify({ score: 5, ...DISPLAY }), basis: '' }] }));
       const pushMs = Date.now() - t0;
       expect(res.results[0]!.outcome).toBe(PushOutcome.APPLIED);
-      expect(pushMs).toBeLessThan(1_000);
+      // Held behind the lookup it would wait about 4 s.
+      expect(pushMs).toBeLessThan(2_500);
       await sweeping;
     } finally {
       spineDelayMs = 0;
+      slowIds = new Set();
     }
     expect(await demandHas(misses)).toEqual(sorted(misses));
   }, 120_000);
@@ -378,13 +389,15 @@ describe('startDemandTopup', () => {
     lines.length = 0;
     spineCalls = 0;
     const topup = startDemandTopup({ ...deps({ day: () => '2032-01-01' }), everyMs: 25 });
-    await new Promise((r) => setTimeout(r, 400));
+    // However slow a sweep is under load: wait for two, not for a fixed time.
+    await vi.waitFor(() => expect(lines.length).toBeGreaterThanOrEqual(2), { timeout: 60_000, interval: 25 });
     await topup.stop();
     const after = lines.length;
-    expect(after).toBeGreaterThanOrEqual(2);
-    await new Promise((r) => setTimeout(r, 100));
+    // A second sweep started while one ran would have found the lock held and logged 'busy'.
+    expect(lines.filter((l) => l.obj['stopped'] === 'busy')).toEqual([]);
+    await new Promise((r) => setTimeout(r, 150));
     expect(lines.length).toBe(after);
-  });
+  }, 90_000);
 
   it('0 is off: no timer, stop() is immediate', async () => {
     lines.length = 0;
