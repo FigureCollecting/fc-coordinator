@@ -352,7 +352,8 @@ describe("F5c: the merged figure's field base", () => {
       const [m] = ids(1, true);
       const [n] = ids(1, false);
       if (twin) known.set(n!, headFor(m!));
-      ok(await u.importMfcExport({ csvText: mfcCsv([row(m!, { score: '5/10' }), row(n!, { score: '6/10' })]), exportDate: '2026-12-01' }));
+      // Both rows state 5 (the twin's one figure has one score); then MFC changes N's to 8.
+      ok(await u.importMfcExport({ csvText: mfcCsv([row(m!, { score: '5/10' }), row(n!, { score: '5/10' })]), exportDate: '2026-12-01' }));
       await new Promise((r) => setTimeout(r, 1_100));
       ok(await u.importMfcExport({ csvText: mfcCsv([row(m!, { score: '5/10' }), row(n!, { score: '8/10' })]), exportDate: '2026-12-02' }));
       known.set(n!, headFor(m!));
