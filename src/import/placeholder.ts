@@ -1,0 +1,155 @@
+// IMPORT-FILL unit 2A: a figure the spine does not know yet is imported at once, held under a
+// PLACEHOLDER HEAD the coordinator mints from the MFC id (sync.proto LABELS: a head the writer mints).
+// To the import it is a resolved figure: copies, statuses and figure values are written exactly as
+// for a spine head. Once the spine learns the id, the member's row base keeps naming the placeholder
+// (the BASE RULE), so a re-import is unchanged rather than refused as a move.
+//
+// THE HEAD: ph('mfc', N) is an RFC 9562 version 8 uuid, `fc1d0001-` then N (1 to 16 digits, the
+// dispatch shape DEMAND_ID_SHAPE) in 56 bits around the version and variant nibbles:
+// fc1d0001-HHHH-8HHH-8HHH-00000000HHHH. Spine product ids are v4 and app-minted heads v5, so neither is
+// ever one. `unph` decodes only a head that re-encodes byte-equal; anything else is not a placeholder.
+//
+// THE BUDGET (one import cannot turn 2 MiB of junk ids into unbounded writes): in export line order,
+// at most PLACEHOLDER_BUDGET.newPerImport new placeholders and copiesPerImport placeholder copies an
+// import, and at most perMember placeholder row bases a member. A row beyond it stays unresolved
+// no_product, exactly as before placeholders, and is not asked for.
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { Ajv2020 } from 'ajv/dist/2020.js';
+import { USER_FACET_PAYLOAD_SCHEMAS } from '@figurecollecting/fc-api-contract';
+import { DEMAND_ID_SHAPE } from './demand.js';
+import type { Row } from './plan.js';
+import type { ExportRow } from './rows.js';
+import type { Write } from './writes.js';
+
+const TAG = 'fc1d0001';
+const HEAD = /^fc1d0001-([0-9a-f]{4})-8([0-9a-f]{3})-8([0-9a-f]{3})-00000000([0-9a-f]{4})$/;
+
+/** The placeholder head of MFC item `id`; throws for an id off DEMAND_ID_SHAPE. */
+export function ph(site: 'mfc', id: string): string {
+  if (site !== 'mfc' || !DEMAND_ID_SHAPE.test(id)) throw new Error('no placeholder head for an id off the dispatch shape');
+  const h = BigInt(id).toString(16).padStart(14, '0');
+  return `${TAG}-${h.slice(0, 4)}-8${h.slice(4, 7)}-8${h.slice(7, 10)}-00000000${h.slice(10, 14)}`;
+}
+
+/** The MFC id a canonical placeholder head encodes, else null. */
+export function unph(head: string): string | null {
+  const m = HEAD.exec(head);
+  if (m === null) return null;
+  const id = BigInt(`0x${m[1]}${m[2]}${m[3]}${m[4]}`).toString();
+  return DEMAND_ID_SHAPE.test(id) && ph('mfc', id) === head ? id : null;
+}
+
+/** Whether `head` is the placeholder head of `id`. */
+export const isPlaceholderOf = (head: string, id: string): boolean => unph(head) === id;
+
+export interface Budget {
+  newPerImport: number;
+  copiesPerImport: number;
+  perMember: number;
+}
+export const PLACEHOLDER_BUDGET: Budget = Object.freeze({ newPerImport: 5_000, copiesPerImport: 10_000, perMember: 20_000 });
+
+export interface Unresolved {
+  row: ExportRow;
+  reason: string;
+}
+
+export interface Decided {
+  /** The rows the plan decides, in line order: spine heads and placeholder heads. */
+  rows: Row[];
+  /** Ids unresolved for their Count or product: each one's row base stands. */
+  keepIds: string[];
+  unresolved: Unresolved[];
+  /** Rows the spine resolved this import (a kept placeholder the spine now knows included). */
+  spineResolved: number;
+  /** The ids to ask MFC for, in line order: new placeholders and kept ones the spine does not know. */
+  demand: string[];
+  /** The placeholders this import creates, for their labels. */
+  created: { head: string; title: string | undefined }[];
+}
+
+/**
+ * Decide every export row against the spine's answer and the member's row bases, under the user's
+ * lock (the bases are read there). A row with a spine head and no placeholder base is resolved as
+ * always; a row whose base names ph(id) keeps ph(id) (BASE RULE); a row with no spine head and no
+ * base becomes ph(id) within the budget; a row with no spine head and a REAL base stands on it.
+ */
+export function decideRows(rows: readonly ExportRow[], heads: ReadonlyMap<string, string>, bases: ReadonlyMap<string, Row>, budget: Budget = PLACEHOLDER_BUDGET): Decided {
+  const out: Decided = { rows: [], keepIds: [], unresolved: [], spineResolved: 0, demand: [], created: [] };
+  let members = [...bases.values()].filter((b) => isPlaceholderOf(b.head, b.id)).length;
+  let created = 0;
+  let copies = 0;
+  const miss = (r: ExportRow, reason: string): void => {
+    out.unresolved.push({ row: r, reason });
+    if (reason !== 'invalid_id' && reason !== 'duplicate_id') out.keepIds.push(r.id!);
+  };
+
+  for (const r of rows) {
+    if (r.reason !== undefined) {
+      miss(r, r.reason);
+      continue;
+    }
+    const id = r.id!;
+    const count = r.count!;
+    const head = heads.get(id);
+    const base = bases.get(id);
+    const row = (h: string): Row => ({ id, head: h, kind: r.kind, count, fields: r.fields });
+    if (base !== undefined && isPlaceholderOf(base.head, id)) {
+      const more = Math.max(0, count - base.count);
+      if (copies + more > budget.copiesPerImport) {
+        miss(r, 'no_product');
+        continue;
+      }
+      copies += more;
+      out.rows.push(row(base.head));
+      if (head === undefined) out.demand.push(id);
+      else out.spineResolved += 1;
+    } else if (head !== undefined) {
+      out.rows.push(row(head));
+      out.spineResolved += 1;
+    } else if (
+      base === undefined &&
+      DEMAND_ID_SHAPE.test(id) &&
+      created < budget.newPerImport &&
+      members < budget.perMember &&
+      copies + count <= budget.copiesPerImport
+    ) {
+      const p = ph('mfc', id);
+      created += 1;
+      members += 1;
+      copies += count;
+      out.rows.push(row(p));
+      out.demand.push(id);
+      out.created.push({ head: p, title: r.title });
+    } else {
+      miss(r, 'no_product');
+    }
+  }
+  return out;
+}
+
+/** uf-label's name: 1 to 200 code points. Escaped at six bytes each it stays under the 3,300-byte cap. */
+export const LABEL_MAX_CODE_POINTS = 200;
+
+const require = createRequire(import.meta.url);
+const labelSchema = new Ajv2020({ strict: true }).compile(
+  JSON.parse(readFileSync(require.resolve(`@figurecollecting/fc-api-contract/${USER_FACET_PAYLOAD_SCHEMAS['uf/label']}`), 'utf8')) as object,
+);
+const CONTROL = /\p{Cc}/gu;
+
+/**
+ * The label of each placeholder this import created, from the export's Title: written only when
+ * the title has text, no label facet exists for the head (the member's own, or one they deleted),
+ * and the payload is valid uf-label; cut to 200 code points. Otherwise none, never a failure. A
+ * title is never logged and never kept in a base.
+ */
+export function labelWrites(created: Decided['created'], facets: ReadonlyMap<string, unknown>, exportDate: string): Write[] {
+  return created.flatMap(({ head, title }) => {
+    const facetKey = `uf/${head}/label`;
+    const name = [...(title ?? '').replace(CONTROL, ' ').trim()].slice(0, LABEL_MAX_CODE_POINTS).join('');
+    if (name === '' || facets.has(facetKey)) return [];
+    const body = { name, edited_at: `${exportDate}T00:00:00Z`, tz: 'UTC' };
+    return labelSchema(body) ? [{ facetKey, op: 'upsert' as const, payload: JSON.stringify(body) }] : [];
+  });
+}

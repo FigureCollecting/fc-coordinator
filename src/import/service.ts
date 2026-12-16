@@ -6,7 +6,9 @@
 //      what its column holds, csv_text over 2 MiB or a bad export_date is INVALID_ARGUMENT.
 //   2. Resolve each MFC id to its spine head, 200 refs a call (./resolve.ts). Spine unreachable:
 //      UNAVAILABLE, before anything is written; a retry is safe.
-//   3. Under the user's lock, the one every Push takes, decide each figure (./plan.ts) and write
+//   3. Under the user's lock, the one every Push takes, decide each row against the member's row
+//      bases (./placeholder.ts: an id the spine does not know is held under its placeholder head,
+//      within the placeholder budget, and named by its Title as a label), decide each figure (./plan.ts) and write
 //      the result through the Push apply path (applyEvent) as ONE server transaction, its marker
 //      imp/mfc/import last (sync.proto rule 7), each write versioned
 //      <server instant>#<import number>#<reserved server device> and minted above the facet's own.
@@ -47,7 +49,8 @@ import {
 } from '../sync/store.js';
 import { recordDemand } from './demand.js';
 import { importOccId } from './occ.js';
-import { CHANGE_ITEM_PREFIX, FIGURE_ITEM_PREFIX, planImport, type Row } from './plan.js';
+import { decideRows, labelWrites } from './placeholder.js';
+import { CHANGE_ITEM_PREFIX, FIGURE_ITEM_PREFIX, planImport } from './plan.js';
 import { frameBefores } from './replay.js';
 import { resolveMfcIds } from './resolve.js';
 import { readExport, type ExportError, type ExportRow } from './rows.js';
@@ -113,31 +116,25 @@ export function createImportRoutes(deps: ImportRoutesDeps): (router: ConnectRout
 
     const rows = readRows(req.csvText);
     const asked = rows.filter((r) => r.reason === undefined);
+    // The spine lookup stays outside the user's lock; what it means for each row depends on the row
+    // bases, so the rows are decided under the lock (./placeholder.ts).
     const heads = await resolveMfcIds(
       deps.spineRead,
       asked.map((r) => r.id!),
       now().toISOString(),
     );
-    const resolved: Row[] = asked.flatMap((r) => {
-      const head = heads.get(r.id!);
-      return head === undefined ? [] : [{ id: r.id!, head, kind: r.kind, count: r.count!, fields: r.fields }];
-    });
-    const unresolved = rows.flatMap((r) => {
-      const reason = r.reason ?? (heads.has(r.id!) ? undefined : 'no_product');
-      return reason === undefined ? [] : [{ row: r, reason }];
-    });
-    // An id unresolved for its Count or its product states nothing new; a duplicate or an invalid id names none.
-    const keepIds = unresolved.flatMap(({ row, reason }) => (reason === 'invalid_id' || reason === 'duplicate_id' ? [] : [row.id!]));
 
     const write = async (tx: Parameters<Parameters<typeof transaction>[1]>[0]): Promise<ImportMfcExportResponse> => {
       await boundLockWaits(tx, lockTimeoutMs);
       await lockUser(tx, userId);
       const importNumber = (await lastImportNumber(tx, userId)) + 1;
       const state = await readImportState(tx, userId);
+      const decided = decideRows(rows, heads, state.rowBases);
+      const { unresolved } = decided;
       const plan = planImport({
         state,
-        rows: resolved,
-        keepIds,
+        rows: decided.rows,
+        keepIds: decided.keepIds,
         importNumber,
         exportDate: req.exportDate,
         occId: (mfcId, ordinal) => importOccId(key, userId, mfcId, ordinal),
@@ -159,7 +156,8 @@ export function createImportRoutes(deps: ImportRoutesDeps): (router: ConnectRout
 
       const version = importVersion((await serverNow(tx)).iso, importNumber);
       const feed = new FeedTransaction();
-      for (const w of plan.writes) {
+      const labels = labelWrites(decided.created, state.facets, req.exportDate);
+      for (const w of [...plan.writes, ...labels]) {
         await applyEvent(tx, userId, { ...w, version: writeVersion(version, state.facets.get(w.facetKey)?.version) }, feed);
       }
       const marker = importMarkerKey(SITE);
@@ -189,13 +187,13 @@ export function createImportRoutes(deps: ImportRoutesDeps): (router: ConnectRout
         kept: { add: new Map(), gone: plan.keptGone },
       });
       await saveExportRows(tx, userId, plan.exportRows);
-      await recordDemand(tx, userId, unresolved, state.rowBases);
+      await recordDemand(tx, userId, decided.demand);
 
       const item = (prefix: string, answers: ImportAnswer[]) => (entry: { head: string; rev: string; payload: string }) =>
         create(ImportReviewItemSchema, { facetKey: `${prefix}${entry.head}`, headId: entry.head, rev: entry.rev, answers, payload: entry.payload });
       const review = plan.pending.map(item(FIGURE_ITEM_PREFIX, [ImportAnswer.KEEP, ImportAnswer.TAKE, ImportAnswer.PER_COPY]));
       return create(ImportMfcExportResponseSchema, {
-        resolved: resolved.length,
+        resolved: decided.spineResolved,
         unresolved: unresolved.map(({ row, reason }) =>
           create(UnresolvedMfcRowSchema, { mfcId: row.rawId, status: row.rawStatus, line: row.line, reason }),
         ),
@@ -204,7 +202,7 @@ export function createImportRoutes(deps: ImportRoutesDeps): (router: ConnectRout
         unchanged: plan.stats.unchanged,
         removed: plan.stats.removed,
         keptNewer: plan.stats.keptNewer,
-        facetsWritten: plan.writes.length + 1,
+        facetsWritten: plan.writes.length + labels.length + 1,
         occurrencesAdded: plan.stats.occurrencesAdded,
         occurrencesStatusChanged: plan.stats.occurrencesStatusChanged,
         occurrencesRemoved: plan.stats.occurrencesRemoved,

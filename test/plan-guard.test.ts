@@ -26,6 +26,7 @@ import { PushOutcome, SyncOp, canonicalVersion } from '@figurecollecting/fc-api-
 import { GetProductsResponseSchema } from '@figurecollecting/ingest-contract/read';
 import type pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { sweepDemand } from '../src/import/demand-topup.js';
 import { editsSince, readFrames } from '../src/import/holds.js';
 import { importOccId } from '../src/import/occ.js';
 import { figureOccs } from '../src/import/store.js';
@@ -181,6 +182,11 @@ beforeAll(async () => {
     await fillClient!.query('ANALYZE');
   });
   oneX = await scenario('1x', ONE_X_ROWS);
+  // IMPORT-FILL 2A: one daily top-up sweep on a later UTC day, when both scenario users are due.
+  scope = 'topup';
+  const quiet = { info: () => {}, warn: () => {}, error: () => {} };
+  await sweepDemand({ db: spied, spineRead: new SpineReadClient(spine.baseUrl), log: quiet, day: () => '2099-01-01' });
+  scope = 'setup';
   await db.admin.query('VACUUM ANALYZE');
 }, 600_000);
 
@@ -256,6 +262,8 @@ describe('plan guard: every statement the scenario sent', () => {
     }
     expect([...unregistered], 'statements with no registry entry').toEqual([]);
     expect([...ambiguous], 'statements matching two entries').toEqual([]);
+    const swept = new Set(captured.filter((c) => c.scope === 'topup').flatMap((c) => entryFor(c.text).map((e) => e.id)));
+    for (const id of ['topup.due', 'topup.candidates', 'topup.quotaUsed', 'demand.quota']) expect(swept.has(id), `the top-up sweep sent ${id}`).toBe(true);
     const today = new Date().toISOString().slice(0, 10);
     expect(REGISTRY.filter((e) => e.allow !== undefined && e.allow.until < today).map((e) => e.id), 'expired allowances').toEqual([]);
   });

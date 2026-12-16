@@ -238,15 +238,14 @@ describe('acceptance (b) to (e): a re-import of a changed export', () => {
     unknown.add(w);
     try {
       const b = await imported(a, [row(x, 'Owned'), row(y, 'Owned'), row(w, 'Wished'), row(`00${x}`, 'Owned'), row(x, 'Owned', { count: 'two' })], DATE_B);
-      expect(b.unresolved).toHaveLength(4);
+      // w, new and unknown, is imported under its placeholder head (IMPORT-FILL unit 2A), so it is not listed.
       expect(b.unresolved.map((u) => [u.mfcId, u.line, u.reason])).toEqual([
         [y, 3, 'no_product'],
-        [w, 4, 'no_product'],
         [`00${x}`, 5, 'duplicate_id'],
         [x, 6, 'duplicate_id'],
       ]);
       // y's base stands for it: its two copies stay, though its Count is now 1; x is unchanged.
-      expect(b).toMatchObject({ resolved: 1, unchanged: 1, removed: 0, occurrencesRemoved: 0, facetsWritten: 1 });
+      expect(b).toMatchObject({ resolved: 1, unchanged: 1, added: 1, occurrencesAdded: 1, removed: 0, occurrencesRemoved: 0 });
     } finally {
       unknown.delete(y);
       unknown.delete(w);

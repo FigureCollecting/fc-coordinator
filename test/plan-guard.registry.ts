@@ -72,11 +72,26 @@ export const REGISTRY: GuardEntry[] = [
   read('importStore.pendingReview', /^SELECT \(SELECT count\(\*\) FROM import_figure_item WHERE user_id = \$1\) \+ \(SELECT count\(\*\) FROM held_edit WHERE user_id = \$1\) AS n$/),
 
   // ── import demand (src/import/demand.ts): primary-key probes and one sorted upsert ─────────
-  write('demand.purgeQuota', /^DELETE FROM import_demand_quota WHERE user_id = \$1 AND day < \(now\(\) AT TIME ZONE 'UTC'\)::date - 1$/),
-  read('demand.quotaUsed', /^SELECT released FROM import_demand_quota WHERE user_id = \$1 AND day = \(now\(\) AT TIME ZONE 'UTC'\)::date$/),
+  write('demand.purgeQuota', /^DELETE FROM import_demand_quota WHERE user_id = \$1 AND day < coalesce\(\$2::date, \(now\(\) AT TIME ZONE 'UTC'\)::date\) - 1$/),
+  read('demand.quotaUsed', /^SELECT released FROM import_demand_quota WHERE user_id = \$1 AND day = coalesce\(\$2::date, \(now\(\) AT TIME ZONE 'UTC'\)::date\)$/),
   read('demand.known', /^SELECT mfc_id FROM mfc_demand WHERE mfc_id = ANY\(\$1::text\[\]\)$/),
   write('demand.record', /^INSERT INTO mfc_demand \(mfc_id\) SELECT id FROM unnest\(\$1::text\[\]\) AS id ORDER BY id ON CONFLICT/),
   write('demand.quota', /^INSERT INTO import_demand_quota \(user_id, day, released\) VALUES/),
+
+  // ── the daily demand top-up (src/import/demand-topup.ts): an hourly sweep of every due member ──
+  { id: 'topup.lock', match: /^SELECT pg_(try_advisory_lock|advisory_unlock)\(\$1\)( AS got)?$/, kind: 'control' },
+  // DUE walks app_user in id order from the last batch's member (keyset, 20 a batch), probing each
+  // member's placeholder bases (index import_row_base_user_head_idx, a uuid range) and quota row: one
+  // pass over all members per sweep, O(members), not O(rows returned); 732 buffers for 0 rows here
+  // without this allowance. A due-member work list needs a migration, which unit 2A may not add; it
+  // belongs with IMPORT-FILL U3's quota migration.
+  read('topup.due', /^SELECT u\.id FROM app_user u WHERE EXISTS \(SELECT 1 FROM import_row_base b WHERE b\.user_id = u\.id AND b\.head_id BETWEEN/, undefined, {
+    reason: 'IMPORT-FILL U2A: one keyset pass over members per hourly sweep; a due-member list comes with U3 (owner: coordinator import)',
+    until: '2027-03-31',
+  }),
+  // The day's window reads the member's placeholder bases (at most 20,000) to return at most 2,000.
+  read('topup.candidates', /^WITH b AS \( SELECT b\.mfc_id, b\.head_id::text AS head, row_number\(\) OVER \(ORDER BY b\.import_number, b\.mfc_id\) - 1 AS pos/),
+  read('topup.quotaUsed', /^SELECT released FROM import_demand_quota WHERE user_id = \$2 AND day = coalesce\(\$1::date, \(now\(\) AT TIME ZONE 'UTC'\)::date\)$/),
 
   // ── late edits (src/import/holds.ts) ────────────────────────────────────────────────────────
   read('holds.lastMarker', /^SELECT max\(marker_seq\) AS seq FROM import_run WHERE user_id = \$1$/),

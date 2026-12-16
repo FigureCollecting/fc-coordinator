@@ -133,6 +133,13 @@ describe('readExport', () => {
     expect(() => readExport(`ID,Status,Note\n1,Owned,"${'x'.repeat(10_001)}"\n`)).toThrow(/line 2.*Note/);
   });
 
+  it('reads the Title as the export has it when the column is there, and none when it is not', () => {
+    expect(readExport('ID,Title,Status\n1," Saber ",Owned\n2,,Wished\n').map((r) => r.title)).toEqual([' Saber ', '']);
+    expect(readExport('ID,Status\n1,Owned\n').map((r) => 'title' in r)).toEqual([false]);
+    // A title never refuses the export, whatever it holds.
+    expect(readExport(`ID,Status,Title\n1,Owned,"${'\u0000x'.repeat(6_000)}"\n`)[0]!.title).toHaveLength(12_000);
+  });
+
   it('reads a short record as blanks and ignores cells past the header', () => {
     expect(pick(readExport('ID,Status,Count,Score\n1,Owned\n2,Wished,2,,extra\n'))).toEqual([
       { line: 2, id: '1', kind: 'owned', count: 1, fields: {}, reason: undefined },

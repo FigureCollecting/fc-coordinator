@@ -295,7 +295,8 @@ describe('the export, read by header', () => {
 describe('unresolved rows', () => {
   it('are listed with their reason, line, id and status as the export has them, and nothing is written for them', async () => {
     const a = await SyncCaller.enrol(h);
-    const [known, gone, countX, over] = [nextId(), nextId(), nextId(), nextId()];
+    // gone: 17 digits, past the placeholder shape, so the spine's miss stays an unresolved row (IMPORT-FILL unit 2A).
+    const [known, gone, countX, over] = [nextId(), `9${'0'.repeat(9)}${nextId()}`, nextId(), nextId()];
     unknown.add(gone);
     const csv = ['ID,Status,Count', `${known},Owned,1`, `${gone},Wished,1`, '0,Owned,1', `0${known},Ordered,1`, `${countX},Owned,x`, `${over},Owned,100`].join('\n');
     const res = ok(await a.importMfcExport({ csvText: csv, exportDate: EXPORT_DATE }));
