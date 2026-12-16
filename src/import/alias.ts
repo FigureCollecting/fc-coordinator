@@ -71,7 +71,9 @@ export function aliasOf(rows: readonly Row[], bases: ReadonlyMap<string, Row>, h
   const importHeads = new Set(all.map((r) => r.head));
   const groups = new Map<string, Set<string>>();
   for (const r of all) {
-    const real = heads.get(r.id);
+    // The spine's head now; for a row base the export dropped and so not asked about, the real head it
+    // names (a placeholder re-listed after the learn and dropped again keeps its group).
+    const real = heads.get(r.id) ?? (unph(r.head) === null ? r.head : undefined);
     const p = phOf(r.id);
     if (real === undefined || p === null || (r.head !== p && !held.has(p))) continue;
     let g = groups.get(real);
@@ -116,18 +118,16 @@ export function aliasState(st: ImportState, alias: Alias): ImportState {
     const merged = new Map<Field, Value | null>();
     for (const field of FIELDS) {
       // The value the app shows: the higher version across the figure's heads (sync.proto ER MERGES).
-      const byVersion = heads
-        .flatMap((hd) => {
-          const f = st.facets.get(`uf/${hd}/${field}`);
-          return f === undefined ? [] : [{ hd, f }];
-        })
-        .sort((x, y) => compareVersion(y.f.version, x.f.version));
-      const newest = byVersion[0]?.f;
+      let newest: Facet | undefined;
+      for (const hd of heads) {
+        const f = st.facets.get(`uf/${hd}/${field}`);
+        if (f !== undefined && (newest === undefined || compareVersion(f.version, newest.version) > 0)) newest = f;
+      }
       if (newest !== undefined) facets.set(`uf/${S}/${field}`, { ...newest, facetKey: `uf/${S}/${field}` });
-      // MFC's last statement for the figure, judged against the value shown: the base of the head that
-      // value comes from (the head an import last wrote it under), else the next newest head's, else
-      // S's own, else a member's.
-      const order = [...byVersion.map((x) => x.hd), ...heads];
+      // MFC's last statement for the figure: the base of the head an import settled last (st.settled),
+      // S first on a tie or when none is known.
+      const last = (hd: string): number => st.settled?.get(hd) ?? -1;
+      const order = [...heads].sort((x, y) => last(y) - last(x));
       const from = order.find((hd) => st.fieldBases.get(hd)?.has(field) === true);
       if (from !== undefined) merged.set(field, st.fieldBases.get(from)!.get(field)!);
     }

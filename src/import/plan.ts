@@ -67,6 +67,8 @@ export interface KeptCopy {
 export interface ImportState extends FigureState {
   items: ReadonlyMap<string, FigureItem>;
   kept: ReadonlyMap<string, KeptCopy>;
+  /** For heads of an aliased figure: the last import that settled each under its own frame (./alias.ts). */
+  settled?: ReadonlyMap<string, number>;
 }
 
 export interface PlanInput {
@@ -270,6 +272,10 @@ export function planImport(input: PlanInput): Plan {
       const entry = changeEntry(S, importNumber, out.done, out.undo);
       plan.writes.push({ facetKey: `${CHANGE_ITEM_PREFIX}${S}`, op: 'upsert', payload: entry.payload });
       plan.applied.push(entry);
+      // The figure has one change entry, as S's replaces S's: one a head of it had before the alias goes.
+      for (const m of members.get(S) ?? []) {
+        if (st.facets.get(`${CHANGE_ITEM_PREFIX}${m}`)?.op === 'upsert') plan.writes.push({ facetKey: `${CHANGE_ITEM_PREFIX}${m}`, op: 'delete', payload: '' });
+      }
     }
 
     // Every op writes to S or moves a copy or field base of it; a row that states nothing new has none.

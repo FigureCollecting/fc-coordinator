@@ -55,7 +55,7 @@ import { CHANGE_ITEM_PREFIX, FIGURE_ITEM_PREFIX, planImport } from './plan.js';
 import { frameBefores, type FrameBefore } from './replay.js';
 import { resolveMfcIds } from './resolve.js';
 import { readExport, type ExportError, type ExportRow } from './rows.js';
-import { lastImportNumber, placeholderBases, readImportState, recordRun, saveBases, saveExportRows } from './store.js';
+import { lastImportNumber, lastSettled, placeholderBases, readImportState, recordRun, saveBases, saveExportRows } from './store.js';
 import { importVersion, writeVersion } from './version.js';
 
 /** import.proto ImportMfcExportRequest.csv_text: at most 2 MiB of UTF-8. */
@@ -129,11 +129,13 @@ export function createImportRoutes(deps: ImportRoutesDeps): (router: ConnectRout
       await boundLockWaits(tx, lockTimeoutMs);
       await lockUser(tx, userId);
       const importNumber = (await lastImportNumber(tx, userId)) + 1;
-      const state = await readImportState(tx, userId);
-      const decided = decideRows(rows, heads, state.rowBases);
+      const read = await readImportState(tx, userId);
+      const decided = decideRows(rows, heads, read.rowBases);
       const { unresolved } = decided;
       // A placeholder whose id the spine now knows is one figure with its real head (./alias.ts).
-      const alias = aliasOf(decided.rows, state.rowBases, heads, heldPlaceholders(state));
+      const alias = aliasOf(decided.rows, read.rowBases, heads, heldPlaceholders(read));
+      // Which head of each such figure an import settled last: its field base is MFC's last statement.
+      const state = { ...read, settled: await lastSettled(tx, userId, [...new Set([...alias.keys(), ...alias.values()])]) };
       const plan = planImport({
         state,
         rows: decided.rows,

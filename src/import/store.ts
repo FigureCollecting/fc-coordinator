@@ -110,6 +110,20 @@ export async function placeholderBases(db: SqlClient, userId: string): Promise<{
   return rows.map((r) => ({ id: r.mfc_id, head: r.head }));
 }
 
+/**
+ * For each of `heads`, the last import that settled it under its own frame (a frame row naming
+ * another figure, `before.figure`, is that figure's): which head's field base MFC stated last.
+ */
+export async function lastSettled(db: SqlClient, userId: string, heads: readonly string[]): Promise<Map<string, number>> {
+  if (heads.length === 0) return new Map();
+  const { rows } = await db.query<{ head: string; n: number }>(
+    `SELECT head_id::text AS head, max(import_number) AS n FROM import_frame
+      WHERE user_id = $1 AND head_id = ANY($2::uuid[]) AND settled AND NOT coalesce(before ? 'figure', false) GROUP BY head_id`,
+    [userId, heads],
+  );
+  return new Map(rows.map((r) => [r.head, Number(r.n)]));
+}
+
 /** The user's last import number; 0 before the first. */
 export async function lastImportNumber(tx: SqlClient, userId: string): Promise<number> {
   const { rows } = await tx.query<{ n: number }>('SELECT coalesce(max(import_number), 0) AS n FROM import_run WHERE user_id = $1', [userId]);

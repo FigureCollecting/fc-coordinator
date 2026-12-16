@@ -33,7 +33,7 @@ import type { Field, Kind } from './rows.js';
 import type { HoldPolicy } from '../sync/service.js';
 import { createLatePolicy } from './holds.js';
 import { keptEndedBy, type FrameBefore } from './replay.js';
-import { pendingReview, readFigureState, saveBases, saveKept } from './store.js';
+import { lastSettled, pendingReview, readFigureState, saveBases, saveKept } from './store.js';
 import { writeVersion } from './version.js';
 import { render, type Listed, type Shown, type Write } from './writes.js';
 
@@ -154,7 +154,7 @@ export function createImportHooks(occIdKey: Uint8Array | null, spineRead: SpineC
       const members = [...new Set([...(frame?.alias ?? []), ...(fresh ?? [])])];
       const parts = [await readFigureState(tx, userId, S, [...sideIds, ...(await rowIdsOf(tx, userId, S))])];
       for (const hd of members) parts.push(await readFigureState(tx, userId, hd, await rowIdsOf(tx, userId, hd)));
-      const own = combine(parts);
+      const own = { ...combine(parts), settled: await lastSettled(tx, userId, [S, ...members]) };
       const alias = new Map(members.map((hd) => [hd, S]));
       const st = aliasState(own, alias);
       const v = new View(st);

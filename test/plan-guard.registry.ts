@@ -56,6 +56,8 @@ export const REGISTRY: GuardEntry[] = [
   read('importStore.figureOccs', /^SELECT split_part\(facet_key, '\/', 2\) AS occ FROM facet_state WHERE user_id = \$1 AND /),
   // The import's pre-lock read of the member's placeholder bases (index import_row_base_user_head_idx, a uuid range).
   read('importStore.placeholderBases', /^SELECT mfc_id, head_id::text AS head FROM import_row_base WHERE user_id = \$1 AND head_id BETWEEN \$2::uuid AND \$3::uuid$/),
+  // An aliased figure's heads only (index import_frame_head_idx): the last import that settled each.
+  read('importStore.lastSettled', /^SELECT head_id::text AS head, max\(import_number\) AS n FROM import_frame WHERE user_id = \$1 AND head_id = ANY\(\$2::uuid\[\]\) AND settled/),
   read('importStore.lastImportNumber', /^SELECT coalesce\(max\(import_number\), 0\) AS n FROM import_run WHERE user_id = \$1$/),
   write('importStore.recordRun', /^INSERT INTO import_run \(user_id, import_number, export_date, version, marker_seq\) VALUES/),
   write('importStore.recordFrames', /^INSERT INTO import_frame \(user_id, import_number, head_id, settled, before\) SELECT/),
