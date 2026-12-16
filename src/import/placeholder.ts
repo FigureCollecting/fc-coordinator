@@ -17,7 +17,7 @@ import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { Ajv2020 } from 'ajv/dist/2020.js';
 import { USER_FACET_PAYLOAD_SCHEMAS } from '@figurecollecting/fc-api-contract';
-import { DEMAND_ID_SHAPE } from './demand.js';
+import { DEMAND_ID_SHAPE, type DemandAsk } from './demand.js';
 import type { Row } from './plan.js';
 import type { ExportRow } from './rows.js';
 import type { Write } from './writes.js';
@@ -67,8 +67,8 @@ export interface Decided {
   unresolved: Unresolved[];
   /** Rows the spine resolved this import (a kept placeholder the spine now knows included). */
   spineResolved: number;
-  /** The ids to ask MFC for, in line order: new placeholders and kept ones the spine does not know. */
-  demand: string[];
+  /** The ids to ask MFC for, with their status, in line order: new placeholders and kept ones the spine does not know. */
+  demand: DemandAsk[];
   /** The placeholders this import creates, for their labels. */
   created: { head: string; title: string | undefined }[];
 }
@@ -107,7 +107,7 @@ export function decideRows(rows: readonly ExportRow[], heads: ReadonlyMap<string
       }
       copies += more;
       out.rows.push(row(base.head));
-      if (head === undefined) out.demand.push(id);
+      if (head === undefined) out.demand.push({ id, kind: r.kind });
       else out.spineResolved += 1;
     } else if (head !== undefined) {
       out.rows.push(row(head));
@@ -124,7 +124,7 @@ export function decideRows(rows: readonly ExportRow[], heads: ReadonlyMap<string
       members += 1;
       copies += count;
       out.rows.push(row(p));
-      out.demand.push(id);
+      out.demand.push({ id, kind: r.kind });
       out.created.push({ head: p, title: r.title });
     } else {
       miss(r, 'no_product');

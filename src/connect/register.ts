@@ -21,6 +21,7 @@ import {
   setEntitlementAuditSink,
 } from '../entitlements/index.js';
 import { createImportHooks } from '../import/answers.js';
+import { demandDailyQuota } from '../import/demand.js';
 import { resolveImportOccKey } from '../import/occ.js';
 import { createImportRoutes, type ImportRoutesDeps } from '../import/service.js';
 import { createReportRoutes, type ReportRoutesDeps } from '../report/service.js';
@@ -108,7 +109,8 @@ export function productionConnectOptions(pool: SyncPool, env: NodeJS.ProcessEnv 
       imageTiers: resolveImageTiers(env),
       restrictions: createDbDisplayRestrictionSource({ db: pool, resolveHeads: spineHeadResolver(spineRead) }),
     },
-    import: { db: pool, spineRead, occIdKey: resolveImportOccKey(env) },
+    // DEMAND_DAILY_QUOTA is read here, at boot: a bad value stops the process before listen.
+    import: { db: pool, spineRead, occIdKey: resolveImportOccKey(env), demandQuota: demandDailyQuota(env) },
     // The app's error reports: limits and the repeat window in this process's memory, nothing in the pool.
     report: {},
   };

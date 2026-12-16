@@ -32,7 +32,9 @@
 //      the entitlement Check and ENTITLEMENT_SIGNING_* for the mint — each of
 //      which, left unset, degrades to a redacted read rather than an outage,
 //      DEMAND_TOPUP_EVERY_MS (default 3600000, 0 = off, else 60000 to
-//      86400000) for the daily demand top-up (import/demand-topup.ts).
+//      86400000) for the daily demand top-up (import/demand-topup.ts),
+//      DEMAND_DAILY_QUOTA (default 2000, 0 to 20000) for the new MFC ids a
+//      member's imports and top-ups may queue a UTC day (import/demand.ts).
 //
 // Transport security is the substrate's job: the Linkerd sidecar (mTLS +
 // AuthorizationPolicy) fronts this port, and the Postgres hop is secured by
@@ -99,7 +101,14 @@ const app = buildApp({
 // IMPORT-FILL: the daily demand top-up (src/import/demand-topup.ts holds every
 // decision). DEMAND_TOPUP_EVERY_MS is read here so a bad value stops the process
 // before listen, as the auth settings above do.
-const topup = startDemandTopup({ db: pool, spineRead: connectOptions.import?.spineRead ?? null, everyMs: topupEveryMs(process.env), log: app.log });
+const topup = startDemandTopup({
+  db: pool,
+  spineRead: connectOptions.import?.spineRead ?? null,
+  everyMs: topupEveryMs(process.env),
+  // The import's quota (DEMAND_DAILY_QUOTA, read once in productionConnectOptions).
+  ...(connectOptions.import?.demandQuota !== undefined ? { quota: connectOptions.import.demandQuota } : {}),
+  log: app.log,
+});
 
 // /healthz no longer reports the database target: it is the one unauthenticated
 // route, and host:port/dbname is a map of the estate. Operators still get it,

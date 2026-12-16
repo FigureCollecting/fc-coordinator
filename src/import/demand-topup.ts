@@ -10,19 +10,26 @@
 //     recorded demand, or an earlier sweep, wrote one). So a member waits at most from UTC midnight to
 //     the end of the next sweep; one skipped (below) is tried again by the next sweep.
 //   - Per member: the candidates are their placeholder row bases whose id is not in mfc_demand in any
-//     state. Reads ROW BASES only, never facets: a head a client pushed never creates demand. The
-//     spine is asked about them OUTSIDE any transaction (an id it knows is never asked of MFC again),
-//     500 at a time, at most TOPUP_LOOKUP_CAP of them, stopping once the day's quota is covered.
+//     state, Owned first, then Ordered, then Wished (U3-1), each class in THE WINDOW's order. Reads
+//     ROW BASES only, never facets: a head a client pushed never creates demand. The spine is asked
+//     about them OUTSIDE any transaction (an id it knows is never asked of MFC again), 500 at a time,
+//     at most C of them, stopping once the day's quota is covered.
+//   - C = max(TOPUP_LOOKUP_CAP, the daily quota), so a quota above 2,000 can be filled.
+//   - KNOWN LIMIT until U3-4 excludes the ids the spine knows: a member with C or more Owned
+//     placeholders the spine knows and mfc_demand never held looks up only those each day, and their
+//     Ordered and Wished ids wait. (An id the dispatch sent stays in mfc_demand and is never a
+//     candidate again, so this takes ids the spine learned by some other path.)
 //   - THE WINDOW (an id the spine knows stays a placeholder for good and is never queued, so it must
 //     never hold the ids behind it back): number the member's n placeholder row bases 0..n-1, oldest
 //     import first, then id, queued ones included. The day's scan starts at position
 //     (D mod ceil(n / C)) * C, D = days since 1970-01-01, C = TOPUP_LOOKUP_CAP, and runs on through
 //     the list cyclically, skipping queued ids. Each window of C positions is a start once every
 //     ceil(n / C) days, and an unknown id in it is reached within C lookups from its start unless
-//     500 unknown ids ahead of it in that window took the day. So with n <= 20,000
-//     (PLACEHOLDER_BUDGET.perMember) and nothing else spending the member's quota, every unknown id is
-//     queued within 4 * ceil(n / 2,000) <= 40 days of the member's last import, whatever the spine
-//     knows; a list of at most C placeholders is always scanned oldest import first. The bound assumes
+//     a day's quota of unknown ids ahead of it in that window took the day. With every row base of one
+//     class, n <= 20,000 (PLACEHOLDER_BUDGET.perMember), C = 2,000 and nothing else spending the
+//     member's quota, every unknown id is queued within 4 * ceil(n / 2,000) <= 40 days of the member's
+//     last import, whatever the spine knows (sooner with a quota above 500); a list of at most C
+//     placeholders is always scanned oldest import first, by class. The bound assumes
 //     the list does not change in that time (no import in between): an import that changes n or
 //     renumbers rows restarts it, and queues its own unknown placeholders itself.
 //   - Then ONE short transaction under the member's lock, as an import takes it (lock_timeout bounded):
@@ -34,7 +41,7 @@
 //   - Logs ONE line of counts. Never an id, a member or a title.
 import type { SpineCatalog } from '../connect/catalog.js';
 import { boundLockWaits, lockUser, transaction, type SqlClient, type SyncPool } from '../sync/store.js';
-import { DEMAND_DAILY_QUOTA, recordDemand } from './demand.js';
+import { DEFAULT_DEMAND_DAILY_QUOTA, recordDemand, type DemandAsk } from './demand.js';
 import { DISPATCH_LOCK_KEY } from './demand-dispatch.js';
 import { PH_HIGH, PH_LOW, isPlaceholderOf } from './placeholder.js';
 import { resolveMfcIds } from './resolve.js';
@@ -44,8 +51,10 @@ const MIN_EVERY_MS = 60_000;
 const MAX_EVERY_MS = 86_400_000;
 /** Due members one query of a sweep fetches; a sweep runs batches until none is due. */
 export const TOPUP_MEMBERS_PER_BATCH = 20;
-/** Candidate ids one member's sweep may ask the spine about, and the window the day's scan starts at. */
+/** Candidate ids one member's sweep may ask the spine about, and the window the day's scan starts at (raised to the quota when that is higher). */
 export const TOPUP_LOOKUP_CAP = 2_000;
+/** Candidate ids one spine lookup step takes before the sweep checks whether the quota is covered. */
+export const TOPUP_LOOKUP_CHUNK = 500;
 /** The sweep's session advisory lock: the dispatch run's key plus one. */
 export const TOPUP_LOCK_KEY = (BigInt(DISPATCH_LOCK_KEY) + 1n).toString();
 const LOCK_TIMEOUT_MS = 5_000;
@@ -86,6 +95,8 @@ export interface TopupDeps {
   now?: () => Date;
   /** The UTC day "YYYY-MM-DD" (tests); unset = the database's own. */
   day?: () => string;
+  /** The member's daily quota (DEMAND_DAILY_QUOTA, the import's); unset = the default. */
+  quota?: number;
   /** True once the process is stopping. */
   stopping?: () => boolean;
 }
@@ -103,14 +114,15 @@ const DUE = `SELECT u.id FROM app_user u
     AND NOT EXISTS (SELECT 1 FROM import_demand_quota q WHERE q.user_id = u.id AND q.day = ${DAY})
     AND u.id > $5::uuid
   ORDER BY u.id LIMIT $4`;
-/** The day's scan: see THE WINDOW at the head of this file. $4 = C, $5 = the day (null = the database's). */
+/** The day's scan: Owned, Ordered, Wished, each in THE WINDOW's order (head of this file). $4 = C, $5 = the day (null = the database's). */
 const CANDIDATES = `WITH b AS (
-    SELECT b.mfc_id, b.head_id::text AS head,
+    SELECT b.mfc_id, b.head_id::text AS head, b.kind,
            row_number() OVER (ORDER BY b.import_number, b.mfc_id) - 1 AS pos, count(*) OVER () AS n
       FROM import_row_base b WHERE b.user_id = $1 AND b.head_id BETWEEN $2::uuid AND $3::uuid)
-  SELECT b.mfc_id, b.head FROM b
+  SELECT b.mfc_id, b.head, b.kind FROM b
   WHERE NOT EXISTS (SELECT 1 FROM mfc_demand d WHERE d.mfc_id = b.mfc_id)
-  ORDER BY (b.pos - ((coalesce($5::date, (now() AT TIME ZONE 'UTC')::date) - date '1970-01-01') % ((b.n + $4 - 1) / $4)) * $4 + b.n) % b.n
+  ORDER BY CASE b.kind WHEN 'owned' THEN 0 WHEN 'ordered' THEN 1 ELSE 2 END,
+           (b.pos - ((coalesce($5::date, (now() AT TIME ZONE 'UTC')::date) - date '1970-01-01') % ((b.n + $4 - 1) / $4)) * $4 + b.n) % b.n
   LIMIT $4`;
 const LEFT = `SELECT released FROM import_demand_quota WHERE user_id = $2 AND day = ${DAY}`;
 
@@ -125,24 +137,27 @@ function report(log: TopupLog, counts: TopupCounts): TopupCounts {
 /** One member's day: the window's candidates, the spine outside any transaction, then one short transaction. */
 async function topUpMember(deps: TopupDeps, client: SqlClient, userId: string, day: string | null, counts: TopupCounts): Promise<void> {
   const now = deps.now ?? (() => new Date());
-  const candidates = (await client.query<{ mfc_id: string; head: string }>(CANDIDATES, [userId, PH_LOW, PH_HIGH, TOPUP_LOOKUP_CAP, day])).rows
+  const quota = deps.quota ?? DEFAULT_DEMAND_DAILY_QUOTA;
+  const candidates: DemandAsk[] = (
+    await client.query<{ mfc_id: string; head: string; kind: DemandAsk['kind'] }>(CANDIDATES, [userId, PH_LOW, PH_HIGH, Math.max(TOPUP_LOOKUP_CAP, quota), day])
+  ).rows
     .filter((r) => isPlaceholderOf(r.head, r.mfc_id))
-    .map((r) => r.mfc_id);
+    .map((r) => ({ id: r.mfc_id, kind: r.kind }));
   const used = (await client.query<{ released: number }>(LEFT, [day, userId])).rows[0]?.released ?? 0;
-  const left = DEMAND_DAILY_QUOTA - used;
-  const ask: string[] = [];
+  const left = quota - used;
+  const ask: DemandAsk[] = [];
   try {
     // Past the ids the spine knows, 500 at a time, until the day's quota is covered.
-    for (let at = 0; at < candidates.length && ask.length < left; at += DEMAND_DAILY_QUOTA) {
-      const chunk = candidates.slice(at, at + DEMAND_DAILY_QUOTA);
-      const heads = await resolveMfcIds(deps.spineRead, chunk, now().toISOString());
+    for (let at = 0; at < candidates.length && ask.length < left; at += TOPUP_LOOKUP_CHUNK) {
+      const chunk = candidates.slice(at, at + TOPUP_LOOKUP_CHUNK);
+      const heads = await resolveMfcIds(deps.spineRead, chunk.map((c) => c.id), now().toISOString());
       counts.looked_up += chunk.length;
-      ask.push(...chunk.filter((id) => !heads.has(id)));
+      ask.push(...chunk.filter((c) => !heads.has(c.id)));
     }
     counts.added += await transaction(deps.db, async (tx) => {
       await boundLockWaits(tx, deps.lockTimeoutMs ?? LOCK_TIMEOUT_MS);
       await lockUser(tx, userId);
-      return recordDemand(tx, userId, ask, day, true);
+      return recordDemand(tx, userId, ask, quota, day, true);
     });
   } catch {
     // The spine unavailable, or the member's lock held past the timeout: nothing was written.
