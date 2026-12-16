@@ -73,6 +73,18 @@ jobs:
       - name: Lint and typecheck
         run: npm run lint
 
+      # The suites boot these from Docker Hub, which refuses shared runners at times (429). Testcontainers pulls only
+      # what is missing, so take them from Google's Docker Hub mirror first; a miss falls back to Docker Hub.
+      - name: Pull the test images from the mirror
+        run: |
+          for image in library/postgres:17-alpine library/postgres:17-bookworm testcontainers/ryuk:0.14.0; do
+            if docker pull --quiet "mirror.gcr.io/${image}"; then
+              docker tag "mirror.gcr.io/${image}" "${image#library/}"
+            else
+              echo "::warning::${image} is not on the mirror; the tests will pull it from Docker Hub"
+            fi
+          done
+
       - name: Test with coverage
         # The 85% line AND branch gate lives in vitest.config.ts, so it fails
         # here and locally on the same thresholds. Testcontainers boots a real
@@ -114,6 +126,12 @@ jobs:
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
+        # BuildKit itself and the base images come from the same mirror; a base image it lacks is read from Docker Hub.
+        with:
+          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["mirror.gcr.io"]
 
       - name: Build production image
         # Build and LOAD, never push. This is the pull_request gate: it proves
@@ -170,6 +188,12 @@ jobs:
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
+        # The mirror, as in the image job.
+        with:
+          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["mirror.gcr.io"]
 
       - name: Extract image metadata
         id: meta
