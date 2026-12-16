@@ -200,6 +200,30 @@ describe('F5a + F5b (C1, C2): app writes under the card head, then a re-import',
   }, 240_000);
 });
 
+describe("F5a: the import's own write lands above the newest head", () => {
+  it('a device 4 minutes ahead re-saves the base score under R; MFC then changes it: MFC\'s 8 shows, as the twin', async () => {
+    const run = async (twin: boolean) => {
+      const u = await SyncCaller.enrol(h);
+      const [b] = ids(1, twin);
+      const [hit] = ids(1, true);
+      ok(await u.importMfcExport({ csvText: mfcCsv([row(b!, { score: '7/10' }), row(hit!)]), exportDate: '2026-12-01' }));
+      known.set(b!, headFor(b!));
+      const { cursor } = await drain(u);
+      // The member's own value equals the base (no change of theirs), at a version minutes in the future (sync.proto THE CLOCK allows five).
+      const ahead = canonicalVersion({ instant: new Date(Date.now() + 240_000), counter: (counter += 1), deviceId: u.deviceId });
+      ok(await u.push({ clientId: randomUUID(), events: [{ ...edit(u, `uf/${headFor(b!)}/score`, { score: 7 }, cursor), version: ahead }] }));
+      const second = ok(await u.importMfcExport({ csvText: mfcCsv([row(b!, { score: '8/10' }), row(hit!)]), exportDate: '2026-12-10' }));
+      const all = fold((await drain(u)).events);
+      return { second: counts(second), b: shownFigure(all, [headFor(b!), ph('mfc', b!)]) };
+    };
+    const R = await run(true);
+    const P = await run(false);
+    expect(R.b.score).toBe(8);
+    expect(P.b).toEqual(R.b);
+    expect(P.second).toEqual(R.second);
+  }, 240_000);
+});
+
 describe('F5b removal: MFC drops a row whose placeholder the app has grouped', () => {
   it('the dropped figure is decided whole, as the twin', async () => {
     const run = async (twin: boolean) => {
