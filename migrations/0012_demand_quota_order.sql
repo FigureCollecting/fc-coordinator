@@ -18,7 +18,10 @@
 -- member alone recorded new ids, the rows first asked for that day were already theirs to anyone who
 -- knows who imported that day; now they also say which of those the member owns, ordered or wished.
 -- When a few members recorded ids the same day, a class one of them holds and the others do not can
--- split that day's crowd.
+-- split that day's crowd. The table carries no member column, but it does not protect against a reader of
+-- the whole database (import_row_base and import_run name a member's ids outright, and a row's xmin equals
+-- the asking import's transaction): mfc_demand must never be exported or granted on its own without
+-- dropping xmin.
 --
 -- LOCKS (PostgreSQL 17): each ALTER TABLE takes ACCESS EXCLUSIVE on its table until the runner's
 -- transaction commits (psql -1). Neither rewrites a table: the CHECKs are checked by one scan of
