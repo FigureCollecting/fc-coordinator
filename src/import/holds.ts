@@ -413,7 +413,7 @@ async function replayFigure(
     // version above it (version.ts writeVersion), so placing it there leaves what the feed had.
     const placedBefore = recorded.filter((r) => r.importNumber <= f.importNumber).map((r) => r.facet);
     const occs = unique([...f.before!.occs, ...occsOf(here), ...occsOf(placedBefore)]);
-    const pre = await facetsBefore(tx, userId, unique([...figureKeys(S, occs), ...here.map(keyOf), ...placedBefore.map(keyOf)]), f.start);
+    const pre = await facetsBefore(tx, userId, unique([...figureKeys(S, occs, f.before!.alias), ...here.map(keyOf), ...placedBefore.map(keyOf)]), f.start);
     const as = decideAgain(frame, S, pre, placedBefore, occId);
     const again = decideAgain(frame, S, pre, [...placedBefore, ...here], occId);
     if (!sameDecision(as, again)) {
@@ -455,7 +455,7 @@ async function reviseOrHold(
   const b = frame.before;
   const ids = unique([...b.rows, ...b.rowBases].map((r) => r.id));
   const occs = unique([...b.occs, ...occsOf(late), ...occsOf(recorded.map((r) => r.facet)), ...(await figureOccs(tx, userId, S, ids))]).sort(bytewise);
-  const keys = figureKeys(S, occs);
+  const keys = figureKeys(S, occs, b.alias);
   const since = await editsSince(tx, userId, f.marker, [...keys, `res/mfc/${S}`], occs);
   const replayedHere = new Set(recorded.map((r) => `${r.facet.facetKey}\n${r.facet.version}`));
   if (since.some((e) => !isServerVersion(e.version) && !replayedHere.has(`${e.facet_key}\n${e.version}`))) return HOLD;

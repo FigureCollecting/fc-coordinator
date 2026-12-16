@@ -1,0 +1,106 @@
+// IMPORT-FILL unit 2(b): THE ALIAS, the import's side. Once the spine learns a placeholder's MFC id N
+// (real head R), GetProducts answers ph(N) with R's card and every device groups ph(N) under it (the
+// ER rule), so the app writes new copies and figure values under R while the member's row base keeps
+// ph(N) for good (the BASE RULE). The import must then see that figure whole, {ph(N), R}, as it sees
+// a member's figure whose N resolved to R from the start (the resolved TWIN): copies (count,
+// ordinals, removal) and figure values (the newest version across the heads, the conflict check
+// against it).
+//
+// THE GROUP of R: R and every ph(N) of a row or row base of this import whose N the spine resolves
+// to R now. It is decided under ONE head, S: R when R is itself a head of the import's rows or row
+// bases (N merged or redirected into another row's figure, both rows then decide as one figure),
+// else the bytewise least ph(N). Every other head of the group aliases S.
+//
+// What changes is the import's VIEW only (aliasState): a copy whose head or base is in the group is a
+// copy of S; S's figure value is the newest of the group's; S's field base is S's own, else a
+// member's. Row bases keep the head they name (the BASE RULE); the plan maps rows to S for deciding
+// and saves them with their own head. Nothing is ever re-keyed: the import writes under S, the app
+// keeps writing where it does.
+import { compareVersion } from '@figurecollecting/fc-api-contract';
+import type { Facet } from '../sync/store.js';
+import { FIELDS, bytewise, type Row, type Value } from './figure.js';
+import type { ImportState } from './plan.js';
+import { unph } from './placeholder.js';
+import type { Field } from './rows.js';
+
+/** Each head of an aliased figure other than S, to S. A head absent here is its own figure. */
+export type Alias = ReadonlyMap<string, string>;
+
+export const NO_ALIAS: Alias = new Map();
+
+/**
+ * The alias of this import: for each row or row base held under ph(N) whose N the spine resolves
+ * (`heads`) to R, the group of R, decided under S as the header says.
+ */
+export function aliasOf(rows: readonly Row[], bases: ReadonlyMap<string, Row>, heads: ReadonlyMap<string, string>): Map<string, string> {
+  const all = [...rows, ...bases.values()];
+  const importHeads = new Set(all.map((r) => r.head));
+  const groups = new Map<string, Set<string>>();
+  for (const r of all) {
+    const real = heads.get(r.id);
+    if (real === undefined || unph(r.head) !== r.id) continue;
+    let g = groups.get(real);
+    if (g === undefined) groups.set(real, (g = new Set()));
+    g.add(r.head);
+  }
+  const out = new Map<string, string>();
+  for (const [real, phs] of groups) {
+    const S = importHeads.has(real) ? real : [...phs].sort(bytewise)[0]!;
+    for (const m of [real, ...phs]) if (m !== S) out.set(m, S);
+  }
+  return out;
+}
+
+/** S's other heads, by S. */
+export function membersOf(alias: Alias): Map<string, string[]> {
+  const out = new Map<string, string[]>();
+  for (const [m, S] of alias) out.set(S, [...(out.get(S) ?? []), m].sort(bytewise));
+  return out;
+}
+
+const OCC_HEAD = /^occ\/[^/]+\/head$/;
+
+/** The state as the import decides on it: every head of a group read as its S (see the header). */
+export function aliasState(st: ImportState, alias: Alias): ImportState {
+  if (alias.size === 0) return st;
+  const canon = (h: string): string => alias.get(h) ?? h;
+  const facets = new Map<string, Facet>(st.facets);
+  for (const [key, f] of st.facets) {
+    if (!OCC_HEAD.test(key) || f.op !== 'upsert') continue;
+    const body = JSON.parse(f.payload) as { head_id: string };
+    const S = alias.get(body.head_id);
+    if (S !== undefined) facets.set(key, { ...f, payload: JSON.stringify({ ...body, head_id: S }) });
+  }
+  const fieldBases = new Map<string, ReadonlyMap<Field, Value | null>>(st.fieldBases);
+  for (const [S, members] of membersOf(alias)) {
+    const heads = [S, ...members];
+    for (const field of FIELDS) {
+      // The value the app shows: the higher version across the figure's heads (sync.proto ER MERGES).
+      let newest: Facet | undefined;
+      for (const hd of heads) {
+        const f = st.facets.get(`uf/${hd}/${field}`);
+        if (f !== undefined && (newest === undefined || compareVersion(f.version, newest.version) > 0)) newest = f;
+      }
+      if (newest !== undefined) facets.set(`uf/${S}/${field}`, { ...newest, facetKey: `uf/${S}/${field}` });
+    }
+    // MFC's last statement for the figure: S's own, else the first a member's base holds.
+    const merged = new Map<Field, Value | null>();
+    for (const field of FIELDS) {
+      for (const hd of heads) {
+        const b = st.fieldBases.get(hd);
+        if (b === undefined || !b.has(field)) continue;
+        const value = b.get(field)!;
+        if (!merged.has(field) || (merged.get(field) === null && value !== null)) merged.set(field, value);
+      }
+    }
+    if (merged.size > 0) fieldBases.set(S, merged);
+  }
+  return {
+    facets,
+    rowBases: new Map([...st.rowBases].map(([id, r]) => [id, alias.has(r.head) ? { ...r, head: canon(r.head) } : r])),
+    copyBases: new Map([...st.copyBases].map(([occ, b]) => [occ, alias.has(b.head) ? { ...b, head: canon(b.head) } : b])),
+    fieldBases,
+    items: st.items,
+    kept: new Map([...st.kept].map(([occ, k]) => [occ, alias.has(k.head) ? { ...k, head: canon(k.head) } : k])),
+  };
+}

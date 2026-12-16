@@ -1,6 +1,7 @@
 // SQL over migrations/0005_import.sql and 0006_import_reimport.sql, run inside the import's or the
 // Push's transaction under lockUser.
 import type { Facet, SqlClient } from '../sync/store.js';
+import { PH_HIGH, PH_LOW } from './placeholder.js';
 import type { Comps, CopyBase, FigureItem, ImportState, KeptCopy, Row } from './plan.js';
 import type { FrameBefore } from './replay.js';
 import type { Field } from './rows.js';
@@ -94,6 +95,19 @@ export async function readFigureState(tx: SqlClient, userId: string, S: string, 
     (await tx.query<ItemRow>(`${ITEMS} AND head_id = $2`, [userId, S])).rows,
     (await tx.query<KeptRow>(`${KEPT} AND head_id = $2`, [userId, S])).rows,
   );
+}
+
+/**
+ * The MFC ids of the user's placeholder row bases (heads in the placeholder uuid range; the caller
+ * keeps those that are exactly ph(id)). Read before the user's lock: the import asks the spine about
+ * them all, so a figure the export no longer lists is still seen whole (./alias.ts).
+ */
+export async function placeholderBases(db: SqlClient, userId: string): Promise<{ id: string; head: string }[]> {
+  const { rows } = await db.query<{ mfc_id: string; head: string }>(
+    'SELECT mfc_id, head_id::text AS head FROM import_row_base WHERE user_id = $1 AND head_id BETWEEN $2::uuid AND $3::uuid',
+    [userId, PH_LOW, PH_HIGH],
+  );
+  return rows.map((r) => ({ id: r.mfc_id, head: r.head }));
 }
 
 /** The user's last import number; 0 before the first. */
