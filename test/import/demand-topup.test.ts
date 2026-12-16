@@ -10,7 +10,6 @@ import { Code, ConnectError } from '@connectrpc/connect';
 import { PushOutcome, SyncOp, canonicalVersion } from '@figurecollecting/fc-api-contract';
 import { GetProductsResponseSchema } from '@figurecollecting/ingest-contract/read';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { DEMAND_DAILY_QUOTA } from '../../src/import/demand.js';
 import { DISPATCH_LOCK_KEY, dispatchDemand } from '../../src/import/demand-dispatch.js';
 import {
   DEFAULT_TOPUP_EVERY_MS,
@@ -37,6 +36,9 @@ const KEY = new Uint8Array(
     'hex',
   ),
 );
+
+/** The daily quota these suites pin (unit 1's 500), for the import and the sweep; the 2,000 default is test/import/demand-order.test.ts's. */
+const DEMAND_DAILY_QUOTA = 500;
 
 let db: SyncDatabase;
 let spine: FakeSpineRead;
@@ -78,7 +80,7 @@ beforeAll(async () => {
     },
   });
   spineRead = new SpineReadClient(spine.baseUrl);
-  h = await startSyncApp(db.app, undefined, undefined, undefined, { import: { db: db.app, spineRead, occIdKey: KEY, lockTimeoutMs: 5_000 } });
+  h = await startSyncApp(db.app, undefined, undefined, undefined, { import: { db: db.app, spineRead, occIdKey: KEY, lockTimeoutMs: 5_000, demandQuota: DEMAND_DAILY_QUOTA } });
 }, 240_000);
 
 afterAll(async () => {
@@ -96,7 +98,7 @@ const log = {
 async function utcDay(offset = 0): Promise<string> {
   return (await db.admin.query<{ d: string }>(`SELECT to_char((now() AT TIME ZONE 'UTC')::date + $1::integer, 'YYYY-MM-DD') AS d`, [offset])).rows[0]!.d;
 }
-const deps = (over: Partial<TopupDeps> = {}): TopupDeps => ({ db: db.app, spineRead, log, lockTimeoutMs: 2_000, ...over });
+const deps = (over: Partial<TopupDeps> = {}): TopupDeps => ({ db: db.app, spineRead, log, lockTimeoutMs: 2_000, quota: DEMAND_DAILY_QUOTA, ...over });
 /** One sweep on `day`: it serves every due member (other tests' members may be due too). */
 const sweepAll = (day: string, over: Partial<TopupDeps> = {}) => sweepDemand(deps({ day: () => day, ...over }));
 
@@ -262,7 +264,7 @@ describe('B1: ids the spine already knows never hold the top-up back', () => {
     const userId = await seedMember(list);
     const from = asked.length;
     // The production lock timeout (no lockTimeoutMs).
-    await sweepDemand({ db: db.app, spineRead, log, day: () => '2042-01-01' });
+    await sweepDemand({ db: db.app, spineRead, log, day: () => '2042-01-01', quota: DEMAND_DAILY_QUOTA });
     const lookedUp = askedOf(new Set(list), from);
     await unseed([userId]);
     expect(lookedUp).toBe(DEMAND_DAILY_QUOTA);

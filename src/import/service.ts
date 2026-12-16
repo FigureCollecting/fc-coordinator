@@ -48,7 +48,7 @@ import {
   type SyncPool,
 } from '../sync/store.js';
 import { aliasOf, aliasState, heldPlaceholders } from './alias.js';
-import { recordDemand } from './demand.js';
+import { DEFAULT_DEMAND_DAILY_QUOTA, recordDemand } from './demand.js';
 import { importOccId } from './occ.js';
 import { decideRows, isPlaceholderOf, labelWrites } from './placeholder.js';
 import { CHANGE_ITEM_PREFIX, FIGURE_ITEM_PREFIX, planImport } from './plan.js';
@@ -74,6 +74,8 @@ export interface ImportRoutesDeps {
   /** The clock export_date is checked against and the spine's now_iso. */
   now?: () => Date;
   lockTimeoutMs?: number;
+  /** NEW MFC ids a member's imports may queue a UTC day (DEMAND_DAILY_QUOTA, ./demand.ts); unset = the default. */
+  demandQuota?: number;
 }
 
 const invalid = (message: string): ConnectError => new ConnectError(message, Code.InvalidArgument);
@@ -103,6 +105,7 @@ function readRows(csvText: string): ExportRow[] {
 export function createImportRoutes(deps: ImportRoutesDeps): (router: ConnectRouter) => void {
   const now = deps.now ?? (() => new Date());
   const lockTimeoutMs = deps.lockTimeoutMs ?? IMPORT_LOCK_TIMEOUT_MS;
+  const demandQuota = deps.demandQuota ?? DEFAULT_DEMAND_DAILY_QUOTA;
 
   const importMfcExport = async (req: ImportMfcExportRequest, ctx: HandlerContext): Promise<ImportMfcExportResponse> => {
     const userId = ctx.values.get(kCallerSubject);
@@ -204,7 +207,7 @@ export function createImportRoutes(deps: ImportRoutesDeps): (router: ConnectRout
         kept: { add: new Map(), gone: plan.keptGone },
       });
       await saveExportRows(tx, userId, plan.exportRows);
-      await recordDemand(tx, userId, decided.demand);
+      await recordDemand(tx, userId, decided.demand, demandQuota);
 
       const item = (prefix: string, answers: ImportAnswer[]) => (entry: { head: string; rev: string; payload: string }) =>
         create(ImportReviewItemSchema, { facetKey: `${prefix}${entry.head}`, headId: entry.head, rev: entry.rev, answers, payload: entry.payload });

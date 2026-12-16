@@ -2,13 +2,15 @@
 // placeholder budget (src/import/placeholder.ts PLACEHOLDER_BUDGET) holds an import to 5,000 new
 // placeholders and 10,000 placeholder copies, in export line order; the rest stay unresolved. Run this
 // file under a 2 GB memory cap. Real migrated Postgres, a fake SpineRead that knows no id. Never prod.
+import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { create } from '@bufbuild/protobuf';
 import { GetProductsResponseSchema } from '@figurecollecting/ingest-contract/read';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { sweepDemand } from '../../src/import/demand-topup.js';
 import { MAX_CSV_BYTES } from '../../src/import/service.js';
-import { PLACEHOLDER_BUDGET, unph } from '../../src/import/placeholder.js';
+import { PLACEHOLDER_BUDGET, ph, unph } from '../../src/import/placeholder.js';
 import { SpineReadClient } from '../../src/spine/spineReadClient.js';
 import { startFakeSpineRead, type FakeSpineRead } from '../helpers/fakeSpineRead.js';
 import { ok, startSyncApp, SyncCaller, type SyncApp } from '../helpers/syncClient.js';
@@ -79,6 +81,42 @@ async function held(userId: string): Promise<{ placeholders: number; copies: num
   );
   return { placeholders: rows.filter((r) => unph(r.head_id) === r.mfc_id).length, copies: Number(copies.rows[0]!.n) };
 }
+
+// First in this file, so no other member is due while it sweeps. 8,000 rows: too many for
+// demand-order.test.ts (the coverage gate's child run).
+describe('U3-1 CHAL1 B1: the top-up keeps 1df1785\'s bound at a quota below 2,000, for any mix of classes', () => {
+  it('8,000 row bases in 32 blocks of 250, quota 1,000: all 6,000 unknown ids queued within ceil(C / Q) * ceil(n / C) = 8 days', async () => {
+    // A worst case found by a model of the sweep (CHAL1 round 1). Per block: its class (0 Owned,
+    // 1 Ordered, 2 Wished) and whether the spine knows it. Sorting a whole day's candidates by class,
+    // or cutting the found ids by class past the starting window, lets later windows' Owned and
+    // Ordered ids pass this window's Wished ids again and again: 9 days.
+    const KIND = '01211101221021101110110120111212';
+    const UNKNOWN = '11110110011111111111111101011000';
+    const kinds = ['owned', 'ordered', 'wished'];
+    const list = Array.from({ length: 8_000 }, (_, p) => ({ id: String(70_000_000 + p), block: Math.floor(p / 250) }));
+    for (const x of list) if (UNKNOWN[x.block] === '0') known.add(x.id);
+    const targets = list.filter((x) => UNKNOWN[x.block] === '1').map((x) => x.id);
+    expect(targets).toHaveLength(6_000);
+    const userId = randomUUID();
+    await db.admin.query('INSERT INTO app_user (id) VALUES ($1)', [userId]);
+    await db.admin.query(
+      `INSERT INTO import_row_base (user_id, mfc_id, head_id, kind, count, fields, import_number)
+       SELECT $1, t.id, t.head, t.kind, 1, '{}'::jsonb, 1 FROM unnest($2::text[], $3::uuid[], $4::text[]) AS t(id, head, kind)`,
+      [userId, list.map((x) => x.id), list.map((x) => ph('mfc', x.id)), list.map((x) => kinds[Number(KIND[x.block])]!)],
+    );
+    const deps = { db: db.app, spineRead: new SpineReadClient(spine.baseUrl), log: { info: () => {}, warn: () => {}, error: () => {} }, lockTimeoutMs: 5_000, quota: 1_000 };
+    // 2027-04-04 is day 20,912 since 1970-01-01, a multiple of the 4 windows: the scan starts at window 0.
+    let took = 0;
+    for (let d = 0; d < 8 && took === 0; d += 1) {
+      const day = new Date(Date.parse('2027-04-04T00:00:00Z') + d * 86_400_000).toISOString().slice(0, 10);
+      await sweepDemand({ ...deps, day: () => day });
+      const { rows } = await db.admin.query<{ n: number }>('SELECT count(*)::integer AS n FROM mfc_demand WHERE mfc_id = ANY($1::text[])', [targets]);
+      if (rows[0]!.n === targets.length) took = d + 1;
+    }
+    await db.admin.query('DELETE FROM import_row_base WHERE user_id = $1', [userId]);
+    expect(took, 'days until all 6,000 were queued (0 = not within 8)').toBe(7);
+  }, 300_000);
+});
 
 describe('F14: the placeholder budget', () => {
   it('a 2 MiB all-unknown export: 5,000 placeholders in line order, the rest unresolved, well inside the 120 s request timeout', async () => {

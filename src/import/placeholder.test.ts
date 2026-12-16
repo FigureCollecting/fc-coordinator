@@ -66,6 +66,8 @@ const r = (id: string | null, extra: Partial<ExportRow> = {}): ExportRow => ({
   ...extra,
 });
 const base = (id: string, head: string, count = 1): [string, Row] => [id, { id, head, kind: 'owned', count, fields: {} }];
+/** The demanded ids, in order. */
+const demanded = (d: { demand: readonly { id: string }[] }): string[] => d.demand.map((a) => a.id);
 const REAL = '00000000-0000-4000-8000-000000000099';
 
 describe('decideRows', () => {
@@ -76,9 +78,19 @@ describe('decideRows', () => {
     expect(d.spineResolved).toBe(7);
     expect(d.rows).toHaveLength(48);
     expect(d.unresolved).toEqual([]);
-    expect(d.demand).toEqual(ids.filter((id) => !heads.has(id)));
-    expect(d.rows.filter((x) => x.head === ph('mfc', x.id)).map((x) => x.id)).toEqual(d.demand);
-    expect(d.created.map((c) => c.head)).toEqual(d.demand.map((id) => ph('mfc', id)));
+    expect(demanded(d)).toEqual(ids.filter((id) => !heads.has(id)));
+    expect(d.rows.filter((x) => x.head === ph('mfc', x.id)).map((x) => x.id)).toEqual(demanded(d));
+    expect(d.created.map((c) => c.head)).toEqual(demanded(d).map((id) => ph('mfc', id)));
+  });
+
+  it('U3-1: each demanded id carries its row\'s status, new and kept placeholders alike, in line order', () => {
+    const bases = new Map([base('2', ph('mfc', '2'))]);
+    const d = decideRows([r('1', { kind: 'wished' }), r('2', { kind: 'ordered' }), r('3')], new Map(), bases);
+    expect(d.demand).toEqual([
+      { id: '1', kind: 'wished' },
+      { id: '2', kind: 'ordered' },
+      { id: '3', kind: 'owned' },
+    ]);
   });
 
   it('BASE RULE (F1): a base naming ph(id) keeps ph(id) even when the spine now resolves the id, and demands nothing for it', () => {
@@ -89,7 +101,7 @@ describe('decideRows', () => {
     ]);
     expect(d.spineResolved).toBe(1);
     // F17: 5 is known to the spine, so only 6 is asked for again; neither is created anew.
-    expect(d.demand).toEqual(['6']);
+    expect(demanded(d)).toEqual(['6']);
     expect(d.created).toEqual([]);
   });
 
@@ -138,7 +150,7 @@ describe('decideRows', () => {
         ['4', 'no_product'],
         ['5', 'no_product'],
       ]);
-      expect(d.demand).toEqual(['1', '2', '3']);
+      expect(demanded(d)).toEqual(['1', '2', '3']);
     });
 
     it('stops a row whose copies would pass the copy limit, and still takes a later row that fits', () => {

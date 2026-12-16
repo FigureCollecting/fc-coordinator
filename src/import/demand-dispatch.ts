@@ -5,8 +5,10 @@
 // ONE RUN:
 //   - Takes a session advisory lock; a run that finds it held sends nothing ('busy').
 //   - Purges quota rows older than yesterday (every member's, not only the ones who import again).
-//   - Picks at most DEMAND_PER_RUN never-sent rows, oldest UTC day first, by id within a day. Unit 1
-//     sends each id ONCE.
+//   - Picks at most DEMAND_PER_RUN pending rows by first_requested_on + 2 * priority, then id (U3-1):
+//     an Owned id of day D ties a Wished id of day D - 4, so Wished waits behind newer Owned and
+//     Ordered ids and never starves; the id, unrelated to members, interleaves them. Unit 1 sends
+//     each id ONCE (a sent row is 'dispatched', never 'pending' again).
 //   - Builds each URL from the fixed template and the id, and refuses any URL off DEMAND_URL_SHAPE
 //     before it is sent (the second wall after 0011's CHECK).
 //   - POSTs {url} only: no priority (WARM), no member credential, no member trace; the run is its own
@@ -113,8 +115,10 @@ export const fetchScrapePost: ScrapePost = async (config, url) => {
 };
 
 const PURGE = "DELETE FROM import_demand_quota WHERE day < (now() AT TIME ZONE 'UTC')::date - 1";
-const PICK = 'SELECT mfc_id FROM mfc_demand WHERE dispatches = 0 ORDER BY first_requested_on, mfc_id LIMIT $1';
-const STAMP = "UPDATE mfc_demand SET dispatched_at = now(), dispatches = dispatches + 1, state = 'dispatched' WHERE mfc_id = $1 AND dispatches = 0";
+// THE PICK (U3-1, 0012's mfc_demand_pick_idx): pending rows by day plus twice the status class, then id.
+export const PICK = "SELECT mfc_id FROM mfc_demand WHERE state = 'pending' ORDER BY first_requested_on + 2 * priority, mfc_id LIMIT $1";
+// The stamp matches the pick (state = 'pending'), so a picked row is always stamped and never sent twice.
+const STAMP = "UPDATE mfc_demand SET dispatched_at = now(), dispatches = dispatches + 1, state = 'dispatched' WHERE mfc_id = $1 AND state = 'pending'";
 const WAITING = "SELECT count(*)::integer AS n FROM mfc_demand WHERE dispatches = 0 AND first_requested_on < (now() AT TIME ZONE 'UTC')::date - 1";
 
 /** One dispatch run: see the head of this file. */

@@ -8,7 +8,7 @@ import { Code, ConnectError } from '@connectrpc/connect';
 import type { ImportMfcExportResponse } from '@figurecollecting/fc-api-contract';
 import { GetProductsResponseSchema } from '@figurecollecting/ingest-contract/read';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { DEMAND_DAILY_QUOTA, recordDemand } from '../../src/import/demand.js';
+import { MAX_DEMAND_DAILY_QUOTA, recordDemand, type DemandAsk } from '../../src/import/demand.js';
 import { SpineReadClient } from '../../src/spine/spineReadClient.js';
 import { transaction } from '../../src/sync/store.js';
 import { startFakeSpineRead, type FakeSpineRead } from '../helpers/fakeSpineRead.js';
@@ -25,6 +25,10 @@ const KEY = new Uint8Array(
   ),
 );
 const EXPORT_DATE = '2026-09-09';
+/** The daily quota these suites pin (unit 1's 500); the 2,000 default is test/import/demand-order.test.ts's. */
+const Q = 500;
+/** Ids asked for as Owned. */
+const owned = (list: readonly string[]): DemandAsk[] => list.map((id) => ({ id, kind: 'owned' }));
 
 let db: SyncDatabase;
 let spine: FakeSpineRead;
@@ -57,7 +61,7 @@ beforeAll(async () => {
     undefined,
     undefined,
     undefined,
-    { import: { db: db.app, spineRead: new SpineReadClient(spine.baseUrl), occIdKey: KEY, lockTimeoutMs: 2_000 } },
+    { import: { db: db.app, spineRead: new SpineReadClient(spine.baseUrl), occIdKey: KEY, lockTimeoutMs: 2_000, demandQuota: Q } },
     (line) => logLines.push(line),
   );
 }, 240_000);
@@ -112,9 +116,9 @@ describe('the demand tables', () => {
     const { rows } = await db.admin.query<{ column_name: string; data_type: string }>(
       "SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'mfc_demand' ORDER BY ordinal_position",
     );
-    expect(rows.map((r) => r.column_name)).toEqual(['mfc_id', 'first_requested_on', 'last_requested_on', 'dispatched_at', 'dispatches', 'state']);
+    expect(rows.map((r) => r.column_name)).toEqual(['mfc_id', 'first_requested_on', 'last_requested_on', 'dispatched_at', 'dispatches', 'state', 'priority']);
     // The request clock is a UTC date, never an instant an import also stamps.
-    expect(rows.map((r) => r.data_type)).toEqual(['text', 'date', 'date', 'timestamp with time zone', 'integer', 'text']);
+    expect(rows.map((r) => r.data_type)).toEqual(['text', 'date', 'date', 'timestamp with time zone', 'integer', 'text', 'smallint']);
     expect(rows.some((r) => r.data_type === 'uuid')).toBe(false);
   });
 
@@ -126,9 +130,9 @@ describe('the demand tables', () => {
     await expect(db.app.query("INSERT INTO mfc_demand (mfc_id, state) VALUES ('9', 'odd')")).rejects.toThrow(/check constraint/);
   });
 
-  it('keeps a quota row per member and UTC day, its count 0 to the daily quota', async () => {
+  it('keeps a quota row per member and UTC day, its count 0 to the largest quota the setting takes', async () => {
     const a = await SyncCaller.enrol(h);
-    await expect(db.app.query('INSERT INTO import_demand_quota (user_id, day, released) VALUES ($1, current_date, $2)', [a.userId, DEMAND_DAILY_QUOTA + 1])).rejects.toThrow(
+    await expect(db.app.query('INSERT INTO import_demand_quota (user_id, day, released) VALUES ($1, current_date, $2)', [a.userId, MAX_DEMAND_DAILY_QUOTA + 1])).rejects.toThrow(
       /check constraint/,
     );
     await expect(db.app.query('INSERT INTO import_demand_quota (user_id, day, released) VALUES (gen_random_uuid(), current_date, 1)')).rejects.toThrow(/foreign key/);
@@ -139,7 +143,7 @@ describe('recordDemand', () => {
   it('drops every id off the dispatchable shape and records the rest', async () => {
     const m = await SyncCaller.enrol(h);
     const [x, y] = ids(2, true);
-    const added = await transaction(db.app, (tx) => recordDemand(tx, m.userId, [x!, '12345678901234567', '0123', '1e5', '１２３', '', y!]));
+    const added = await transaction(db.app, (tx) => recordDemand(tx, m.userId, owned([x!, '12345678901234567', '0123', '1e5', '１２３', '', y!]), Q));
     expect(added).toBe(2);
     expect(await demandHas([x!, y!, '12345678901234567', '123', '0123'])).toEqual(sorted([x!, y!]));
     expect(await quota(m.userId)).toEqual([{ day: expect.any(String), released: 2 }]);
@@ -147,9 +151,9 @@ describe('recordDemand', () => {
 
   it('nothing to record writes no quota row, unless the day is to be marked', async () => {
     const m = await SyncCaller.enrol(h);
-    expect(await transaction(db.app, (tx) => recordDemand(tx, m.userId, ['12345678901234567']))).toBe(0);
+    expect(await transaction(db.app, (tx) => recordDemand(tx, m.userId, owned(['12345678901234567']), Q))).toBe(0);
     expect(await quota(m.userId)).toEqual([]);
-    expect(await transaction(db.app, (tx) => recordDemand(tx, m.userId, [], '2026-12-01', true))).toBe(0);
+    expect(await transaction(db.app, (tx) => recordDemand(tx, m.userId, [], Q, '2026-12-01', true))).toBe(0);
     expect(await quota(m.userId)).toEqual([{ day: '2026-12-01', released: 0 }]);
   });
 });
@@ -318,9 +322,9 @@ describe('the daily quota', () => {
   it('recordDemand called directly: 4,500 offered ids, the first 500 recorded in one pass', async () => {
     const m = await SyncCaller.enrol(h);
     const misses = ids(4_500, true);
-    await transaction(db.app, (tx) => recordDemand(tx, m.userId, misses));
+    await transaction(db.app, (tx) => recordDemand(tx, m.userId, owned(misses), Q));
     expect(await demandHas(misses)).toEqual(sorted(misses.slice(0, 500)));
-    expect(await quota(m.userId)).toEqual([{ day: expect.any(String), released: DEMAND_DAILY_QUOTA }]);
+    expect(await quota(m.userId)).toEqual([{ day: expect.any(String), released: Q }]);
   });
 });
 
@@ -340,7 +344,7 @@ describe('the UTC day, whatever the session time zone', () => {
       const { local, utc } = rows[0]!;
       expect(local).not.toBe(utc);
       await client.query('BEGIN');
-      await recordDemand(client, m.userId, misses);
+      await recordDemand(client, m.userId, owned(misses), Q);
       await client.query('COMMIT');
       expect(await quota(m.userId)).toEqual([{ day: utc, released: 3 }]);
       const mine = (await demandRows()).filter((d) => misses.includes(d.mfc_id));
