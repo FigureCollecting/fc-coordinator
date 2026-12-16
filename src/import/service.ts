@@ -35,6 +35,7 @@ import {
 } from '@figurecollecting/fc-api-contract';
 import type { SpineCatalog } from '../connect/catalog.js';
 import { kCallerDevice, kCallerSubject } from '../connect/identity.js';
+import { errorCause } from '../platform/errorCause.js';
 import {
   FeedTransaction,
   LOCK_NOT_AVAILABLE,
@@ -77,7 +78,11 @@ export interface ImportRoutesDeps {
   lockTimeoutMs?: number;
   /** NEW MFC ids a member's imports may queue a UTC day (DEMAND_DAILY_QUOTA, ./demand.ts); unset = the default. */
   demandQuota?: number;
+  /** The app's logger: an unexpected failure's cause (../platform/errorCause.ts). Unset = silent. */
+  log?: ImportLog;
 }
+
+export type ImportLog = (level: 'error', fields: Record<string, unknown>, message: string) => void;
 
 const invalid = (message: string): ConnectError => new ConnectError(message, Code.InvalidArgument);
 
@@ -253,7 +258,19 @@ export function createImportRoutes(deps: ImportRoutesDeps): (router: ConnectRout
     }
   };
 
+  const guarded = async (req: ImportMfcExportRequest, ctx: HandlerContext): Promise<ImportMfcExportResponse> => {
+    try {
+      return await importMfcExport(req, ctx);
+    } catch (err) {
+      // A ConnectError is an answer the caller is told. Anything else is a fault it sees only as
+      // Connect's "internal error": the line says what failed, by name and SQLSTATE, and never a
+      // value, an id or SQL (COORD-500-CAUSE).
+      if (!(err instanceof ConnectError)) deps.log?.('error', { event: 'import.failed', ...errorCause(err) }, 'import failed');
+      throw err;
+    }
+  };
+
   return (router: ConnectRouter) => {
-    router.service(ImportService, { importMfcExport });
+    router.service(ImportService, { importMfcExport: guarded });
   };
 }

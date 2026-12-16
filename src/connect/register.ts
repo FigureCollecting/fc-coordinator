@@ -168,7 +168,9 @@ export function registerConnect(app: FastifyInstance, options: ConnectOptions): 
           listLog: (event, message) => app.log.info(event, message),
           ...options.catalog,
         });
-  const importRoutes = options.import === undefined ? undefined : createImportRoutes(options.import);
+  // An import's unexpected failure is logged by its cause on the app's logger (COORD-500-CAUSE).
+  const importRoutes =
+    options.import === undefined ? undefined : createImportRoutes({ log: (level, fields, message) => app.log[level](fields, message), ...options.import });
   // Each report's line goes to the app's logger, with the trace of the request that carried it.
   const reportRoutes =
     options.report === undefined

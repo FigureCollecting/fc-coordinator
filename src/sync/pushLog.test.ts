@@ -107,11 +107,12 @@ describe('the sync.push line of a Push that failed', () => {
     expect(pushErrorLine(new ConnectError('retry later', Code.Unavailable), 1)).toMatchObject({ code: 'unavailable' });
   });
 
-  it('names INTERNAL for any other error, as Connect answers it, and never its message', () => {
-    const text = JSON.stringify(pushErrorLine(new Error('invalid input syntax for type uuid: "a-value"'), 1));
-    expect(JSON.parse(text)).toEqual({ outcome: 'error', code: 'internal', events: 1 });
+  it('names INTERNAL for any other error, as Connect answers it, with its name and SQLSTATE and never its message (COORD-500-CAUSE)', () => {
+    const text = JSON.stringify(pushErrorLine(Object.assign(new Error('invalid input syntax for type uuid: "a-value"'), { name: 'error', code: '22P02' }), 1));
+    expect(JSON.parse(text)).toEqual({ outcome: 'error', code: 'internal', events: 1, error: 'error', sqlstate: '22P02' });
     expect(text).not.toContain('a-value');
-    expect(pushErrorLine('thrown as a string', 0)).toEqual({ outcome: 'error', code: 'internal', events: 0 });
+    expect(pushErrorLine(new Error('no code'), 2)).toEqual({ outcome: 'error', code: 'internal', events: 2, error: 'Error' });
+    expect(pushErrorLine('thrown as a string', 0)).toEqual({ outcome: 'error', code: 'internal', events: 0, error: 'string' });
   });
 });
 
@@ -124,6 +125,7 @@ describe('the sync field allow-list', () => {
         'applied',
         'code',
         'duplicate',
+        'error',
         'events',
         'held',
         'oldest_age',
@@ -137,6 +139,7 @@ describe('the sync field allow-list', () => {
         'replay',
         'resend_stale',
         'review',
+        'sqlstate',
         'stale',
         'unspecified',
       ].sort(),
