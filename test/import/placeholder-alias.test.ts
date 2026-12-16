@@ -48,20 +48,23 @@ beforeAll(async () => {
         if (head !== undefined) byHead.set(head, [...(byHead.get(head) ?? []), id]);
       }
       const heads = [...byHead.keys()];
+      const size = request.pageSize === 0 ? 50 : Math.min(request.pageSize, 200);
       const start = request.pageToken === '' ? 0 : Number(request.pageToken);
       return create(GetProductsResponseSchema, {
         productsJson: JSON.stringify({
           products: heads
-            .slice(start, start + 50)
+            .slice(start, start + size)
             .map((head) => ({ productId: head, requestedAs: byHead.get(head)!.map((nativeId) => ({ sourceItem: { site: 'mfc', nativeId } })) })),
           unresolved: start === 0 ? ids.filter((i) => !known.has(i)).map((nativeId) => ({ sourceItem: { site: 'mfc', nativeId } })) : [],
           coverage: {},
         }),
-        nextPageToken: start + 50 < heads.length ? String(start + 50) : '',
+        nextPageToken: start + size < heads.length ? String(start + size) : '',
       });
     },
   });
-  h = await startSyncApp(db.app, undefined, undefined, undefined, { import: { db: db.app, spineRead: new SpineReadClient(spine.baseUrl), occIdKey: KEY } });
+  const spineRead = new SpineReadClient(spine.baseUrl);
+  // The catalog is mounted too: GetProducts on the same database the import writes (F6, the load line).
+  h = await startSyncApp(db.app, undefined, undefined, undefined, { import: { db: db.app, spineRead, occIdKey: KEY }, catalog: { spineRead, mediaBaseUrl: null } });
 }, 240_000);
 
 afterAll(async () => {
@@ -258,5 +261,65 @@ describe('F5c: the alias target is itself an import head (N merged into M)', () 
     expect.soft(P.same).toEqual(R.same);
     expect.soft(P.fig).toEqual(R.fig);
     expect.soft(P.folded).toEqual(R.folded);
+  }, 240_000);
+});
+
+const phRef = (id: string) => ({ ref: { case: 'headId' as const, value: ph('mfc', id) } });
+const demandRows = async () =>
+  (await db.admin.query<{ r: string }>(`SELECT row_to_json(d)::text AS r FROM mfc_demand d ORDER BY mfc_id`)).rows.map((x) => x.r);
+const quotaRows = async () =>
+  (await db.admin.query<{ r: string }>(`SELECT row_to_json(q)::text AS r FROM import_demand_quota q ORDER BY user_id, day`)).rows.map((x) => x.r);
+
+describe('F6: a read never creates fetch demand', () => {
+  it('1,000 GetProducts calls naming ph heads (resolved, unresolved, never imported) leave mfc_demand and the quota rows as they were', async () => {
+    const u = await SyncCaller.enrol(h);
+    const misses = ids(100, false);
+    const hits = ids(100, true);
+    const strangers = ids(100, false);
+    ok(await u.importMfcExport({ csvText: mfcCsv([...misses, ...hits].map((id) => row(id))), exportDate: '2026-12-01' }));
+    const demand = await demandRows();
+    const quota = await quotaRows();
+    expect(demand.length).toBeGreaterThanOrEqual(100);
+    let cards = 0;
+    let unresolved = 0;
+    for (let i = 0; i < 1_000; i += 1) {
+      const res = ok(await u.getProducts({ refs: [phRef(misses[i % 100]!), phRef(hits[i % 100]!), phRef(strangers[i % 100]!)] }));
+      cards += res.products.length;
+      unresolved += res.unresolved.length;
+    }
+    // Real hits AND real misses answered (F13): every call 1 card and 2 unresolved, each named ph again.
+    expect([cards, unresolved]).toEqual([1_000, 2_000]);
+    expect(await demandRows()).toEqual(demand);
+    expect(await quotaRows()).toEqual(quota);
+  }, 240_000);
+});
+
+describe('the load line: GetProducts for 5,000 ph heads', () => {
+  it('25 calls of 200 refs (half resolved), as a device re-asks them, four rounds: p95 recorded', async () => {
+    const u = await SyncCaller.enrol(h);
+    // Hits and misses interleaved (7,919 is prime to 5,000, so this is a permutation).
+    const all = [...ids(2_500, true), ...ids(2_500, false)].map((_, i, xs) => xs[(i * 7_919) % xs.length]!);
+    const ms: number[] = [];
+    let cards = 0;
+    let unresolved = 0;
+    for (let round = 0; round < 4; round += 1) {
+      for (let at = 0; at < all.length; at += 200) {
+        const refs = all.slice(at, at + 200).map(phRef);
+        let token = '';
+        const t0 = performance.now();
+        do {
+          const res = ok(await u.getProducts({ refs, pageSize: 200, pageToken: token }));
+          cards += res.products.length;
+          unresolved += res.unresolved.length;
+          token = res.nextPageToken;
+        } while (token !== '');
+        ms.push(performance.now() - t0);
+      }
+    }
+    ms.sort((a, b) => a - b);
+    const p = (q: number) => ms[Math.min(ms.length - 1, Math.ceil(q * ms.length) - 1)]!;
+    console.log(`LOAD 5000 ph heads: ${ms.length} calls, p50 ${p(0.5).toFixed(1)} ms, p95 ${p(0.95).toFixed(1)} ms, max ${ms[ms.length - 1]!.toFixed(1)} ms`);
+    expect([cards, unresolved]).toEqual([10_000, 10_000]);
+    expect(p(0.95)).toBeLessThan(2_000);
   }, 240_000);
 });
