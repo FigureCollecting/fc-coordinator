@@ -456,9 +456,11 @@ describe('the top-up\'s pre-write: a race, a failure, and a failure after it', (
   }, 60_000);
 
   it('TOP-UP FAILURE: the pre-write fails: the member is still topped up, nothing is recorded, and the failure is counted', async () => {
-    const [k, miss] = [fresh(), fresh()];
+    const [k, miss, k2] = [fresh(), fresh(), fresh()];
     const u = await candidates([k, miss]);
+    await candidates([k2]);
     known.set(k, headFor(k));
+    known.set(k2, headFor(k2));
     const lines: object[] = [];
     await db.admin.query('REVOKE INSERT, UPDATE ON mfc_known FROM coordinator');
     let counts;
@@ -471,7 +473,9 @@ describe('the top-up\'s pre-write: a race, a failure, and a failure after it', (
     expect(await quotaRows(u.userId)).toBe('1');
     expect(await knownRows(k)).toEqual([]);
     expect(counts).toMatchObject({ skipped: 0 });
-    expect(counts!.known_failed).toBeGreaterThanOrEqual(1);
+    // Both members failed to record; the cause is logged once a sweep, with counts and never an id.
+    expect(counts!.known_failed).toBeGreaterThanOrEqual(2);
+    expect(lines.filter((l) => (l as { event?: string }).event === 'demand.topup.known_failed')).toHaveLength(1);
     expect(JSON.stringify(lines)).not.toContain(k);
   }, 60_000);
 
