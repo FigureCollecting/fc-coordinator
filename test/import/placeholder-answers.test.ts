@@ -323,7 +323,7 @@ describe('A6: a placeholder MFC dropped, re-listed after the spine learned N (B1
 });
 
 describe('A7 (U3-4, CHAL2 S-a): the spine unreachable at answer time', () => {
-  it('a placeholder item is decided from mfc_known, exactly as with the spine up, with no spine call; an item with no placeholder too', async () => {
+  it('a placeholder item is decided from mfc_known, exactly as with the spine up, with at most one spine call; an item with no placeholder too', async () => {
     const run = async (down: boolean) => {
       const u = await SyncCaller.enrol(h);
       const a = fresh();
@@ -381,7 +381,46 @@ describe('A7 (U3-4, CHAL2 S-a): the spine unreachable at answer time', () => {
     // the spine up or down (were R left out of the group, TAKE would add an MFC copy: two).
     expect(up.seen.a).toMatchObject({ owned: 1 });
     expect(down.seen).toEqual(up.seen);
-    // a is known: nothing is asked of the spine, up or down.
-    expect([up.asked, down.asked]).toEqual([0, 0]);
+    // One lookup for the Push's answers at most, up or down (CHAL1 S1: the spine is asked fresh when up).
+    expect(up.asked).toBeLessThanOrEqual(1);
+    expect(down.asked).toBeLessThanOrEqual(1);
+  }, 240_000);
+});
+
+describe('CHAL1 S1: the spine up, an answer uses its fresh head, not only the known one', () => {
+  it('a -> R1 recorded, the spine then merges R1 into R2 and the member\'s copy is under R2: TAKE adds no duplicate copy', async () => {
+    const u = await SyncCaller.enrol(h);
+    const a = fresh();
+    const hit = fresh();
+    known.set(hit, headFor(hit));
+    ok(await u.importMfcExport({ csvText: mfcCsv([row(a, { score: '7/10' }), row(hit)]), exportDate: '2026-12-01' }));
+    const { cursor } = await drain(u);
+    ok(await u.push({ clientId: randomUUID(), events: [edit(u, `uf/${ph('mfc', a)}/score`, { score: 9 }, cursor)] }));
+    await sleep(1_100);
+    const second = ok(await u.importMfcExport({ csvText: mfcCsv([row(a, { score: '8/10' }), row(hit)]), exportDate: '2026-12-02' }));
+    const onPh = second.review.flatMap((g) => g.items).find((i) => i.headId === ph('mfc', a))!;
+    // a -> R1 recorded by GetProducts; then the spine merges R1 into R2, and the member's copy is under R2.
+    known.set(a, headFor(a));
+    ok(await u.getProducts({ refs: [{ ref: { case: 'headId', value: ph('mfc', a) } }] }));
+    const R2 = headFor(`${a}-merged`);
+    known.set(a, R2);
+    const { cursor: c1, events: seen } = await drain(u);
+    const mfcCopy = [...fold(seen).values()].find((e) => /^occ\/[^/]+\/head$/.test(e.facetKey) && payloadOf<{ head_id: string }>(e)?.head_id === ph('mfc', a))!;
+    const gone = mfcCopy.facetKey.split('/')[1]!;
+    const del = (facetKey: string) => ({ ...edit(u, facetKey, {}, c1), op: SyncOp.DELETE, payload: '' });
+    const occ = randomUUID();
+    ok(
+      await u.push({
+        clientId: randomUUID(),
+        events: [del(`occ/${gone}/head`), del(`occ/${gone}/status`), edit(u, `occ/${occ}/head`, { head_id: R2 }, c1), edit(u, `occ/${occ}/status`, { status: 'owned' }, c1)],
+      }),
+    );
+    const { cursor: c2 } = await drain(u);
+    const calls = spineCalls;
+    const res = ok(await u.push({ clientId: randomUUID(), events: [edit(u, `res/mfc/${onPh.headId}`, { item: 'figure', rev: onPh.rev, choice: 'take' }, c2)] }));
+    expect(spineCalls - calls).toBe(1);
+    expect(res.results.map((r) => PushOutcome[r.outcome])).toEqual(['APPLIED']);
+    const all = fold((await drain(u)).events);
+    expect(shown(all, [R2, headFor(a), ph('mfc', a)])).toMatchObject({ owned: 1 });
   }, 240_000);
 });

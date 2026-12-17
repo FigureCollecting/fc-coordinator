@@ -13,7 +13,8 @@ import { PushOutcome, SyncOp, canonicalVersion, type SyncEvent } from '@figureco
 import { GetProductsResponseSchema } from '@figurecollecting/ingest-contract/read';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { sweepDemand } from '../../src/import/demand-topup.js';
-import { placeholdersOfKnown } from '../../src/import/known.js';
+import { placeholdersOfKnown, recordKnown } from '../../src/import/known.js';
+import { PH_FORMAT } from '../../src/import/placeholder.js';
 import { KNOWN_PASSES } from '../../src/import/service.js';
 import { ph } from '../../src/import/placeholder.js';
 import { SpineReadClient } from '../../src/spine/spineReadClient.js';
@@ -21,6 +22,7 @@ import type { SqlClient } from '../../src/sync/store.js';
 import { startFakeSpineRead, type FakeSpineRead } from '../helpers/fakeSpineRead.js';
 import { DISPLAY, ok, startSyncApp, SyncCaller, type SyncApp } from '../helpers/syncClient.js';
 import { startSyncDatabase, type SyncDatabase } from '../helpers/syncDatabase.js';
+import { CapturedLog } from '../helpers/syncLog.js';
 import { headFor, mfcCsv, type FixtureRow } from './fixture.js';
 
 const require = createRequire(import.meta.url);
@@ -39,7 +41,11 @@ let h: SyncApp;
 const known = new Map<string, string>();
 /** The fake spine fails every call while set; it counts every call and every MFC ref. */
 let down = false;
+/** A lookup naming one of these ids fails. */
+const downFor = new Set<string>();
 let calls = 0;
+/** The app's log lines (JSON). */
+const appLog = new CapturedLog();
 const refsAsked: string[] = [];
 /** GetProducts' known-ids writes go through here: counted, and failed while `failKnown`. */
 let knownQueries = 0;
@@ -60,6 +66,7 @@ beforeAll(async () => {
       calls += 1;
       if (down) throw new ConnectError('down', Code.Unavailable);
       const ids = request.refs.flatMap((r) => (r.ref.case === 'sourceItem' ? [r.ref.value.nativeId] : []));
+      if (ids.some((id) => downFor.has(id))) throw new ConnectError('down', Code.Unavailable);
       if (request.pageToken === '') refsAsked.push(...ids);
       const byHead = new Map<string, object[]>();
       for (const r of request.refs) {
@@ -81,7 +88,7 @@ beforeAll(async () => {
   h = await startSyncApp(db.app, undefined, undefined, undefined, {
     import: { db: db.app, spineRead, occIdKey: KEY },
     catalog: { spineRead, mediaBaseUrl: null, known: knownDb },
-  });
+  }, appLog.sink);
 }, 240_000);
 
 afterAll(async () => {
@@ -556,6 +563,7 @@ describe('the answer\'s lookup pre-write: a race, a failure, and a failure after
   it('ANSWER FAILURE: the lookup\'s pre-write fails: the answer is still decided with the spine\'s R, writes nothing naming R, and records nothing', async () => {
     const { u, a, answer } = await itemOnPlaceholder();
     const top = await feedTop(u.userId);
+    const mark = appLog.mark();
     await db.admin.query('REVOKE INSERT, UPDATE ON mfc_known FROM coordinator');
     let res;
     try {
@@ -566,6 +574,12 @@ describe('the answer\'s lookup pre-write: a race, a failure, and a failure after
     expect(outcomes(res)).toEqual(['APPLIED']);
     expect(await knownRows(a)).toEqual([]);
     expect(await naming(u.userId, top, headFor(a))).toBe(0);
+    // N7: the failure is logged by its cause, as the import and the top-up log theirs; never an id.
+    const lines = appLog.raw.slice(mark).filter((l) => l.includes('answers.known_failed'));
+    expect(lines).toHaveLength(1);
+    expect(JSON.parse(lines[0]!)).toMatchObject({ level: 'warn', event: 'answers.known_failed', sqlstate: '42501' });
+    expect(lines[0]).not.toContain(a);
+    expect(lines[0]).not.toContain(u.userId);
   }, 60_000);
 
   it('ANSWER, pre-write lands then the Push\'s transaction fails (lock wait times out): the known row stays, nothing of the member is written', async () => {
@@ -659,4 +673,81 @@ describe('D7: the daily top-up never looks up an id mfc_known holds, and records
     await db.admin.query('DELETE FROM mfc_demand WHERE mfc_id = ANY($1::text[])', [mine]);
     expect(await sweep('2041-03-02')).toEqual(mine.slice(3).sort());
   }, 240_000);
+
+  it('N7: a later lookup chunk failing keeps what the earlier chunks learned (the member is skipped, retried next sweep)', async () => {
+    const mine = Array.from({ length: 520 }, () => fresh());
+    const u = await holder(mine);
+    await db.admin.query('DELETE FROM mfc_demand WHERE mfc_id = ANY($1::text[])', [mine]);
+    await db.admin.query('DELETE FROM import_demand_quota WHERE user_id = $1', [u.userId]);
+    const [k, late] = [mine[0]!, mine[510]!];
+    known.set(k, headFor(k));
+    downFor.add(late);
+    let counts;
+    try {
+      counts = await sweepDemand({ db: db.app, spineRead: new SpineReadClient(spine.baseUrl), log: { info: () => {}, warn: () => {}, error: () => {} }, day: () => '2041-06-01' });
+    } finally {
+      downFor.delete(late);
+    }
+    expect(counts.skipped).toBeGreaterThanOrEqual(1);
+    expect(await knownRows(k)).toEqual([`${k} ${headFor(k)}`]);
+    expect((await db.admin.query('SELECT 1 FROM import_demand_quota WHERE user_id = $1', [u.userId])).rows).toEqual([]);
+  }, 240_000);
+});
+
+describe('CHAL1 S2: a repeat leaves no trace on mfc_known (no row version, no row lock)', () => {
+  const sys = async (ids: string[]) =>
+    (await db.admin.query<{ r: string }>('SELECT mfc_id || \' \' || xmin || \' \' || xmax || \' \' || ctid AS r FROM mfc_known WHERE mfc_id = ANY($1::text[]) ORDER BY mfc_id', [ids])).rows.map(
+      (x) => x.r,
+    );
+
+  it('repeats by the same member (GetProducts, (mfc,N), an import) and by another holder: xmin, xmax and ctid of every row unchanged, xmax 0', async () => {
+    const ids = [fresh(), fresh(), fresh()];
+    const a = await holder(ids);
+    const b = await holder(ids.slice(0, 2));
+    for (const id of ids) known.set(id, headFor(id));
+    ok(await a.getProducts({ refs: ids.map(phRef) }));
+    const first = await sys(ids);
+    expect(first).toHaveLength(3);
+    expect(first.every((r) => r.split(' ')[2] === '0')).toBe(true);
+    ok(await a.getProducts({ refs: ids.map(phRef) }));
+    ok(await a.getProducts({ refs: ids.map(mfcRef) }));
+    ok(await b.getProducts({ refs: ids.slice(0, 2).map(phRef) }));
+    await sleep(1_100);
+    ok(await a.importMfcExport({ csvText: mfcCsv(ids.map((id) => row(id))), exportDate: '2026-12-03' }));
+    expect(await sys(ids)).toEqual(first);
+  }, 60_000);
+
+  it('two members record the same new id at once: one row with the spine\'s head, both answered with the card', async () => {
+    const n = fresh();
+    const a = await holder([n]);
+    const b = await holder([n]);
+    known.set(n, headFor(n));
+    const [ra, rb] = await Promise.all([a.getProducts({ refs: [phRef(n)] }), b.getProducts({ refs: [phRef(n)] })]);
+    expect([ok(ra), ok(rb)].map((r) => r.products.map((p) => p.headId))).toEqual([[headFor(n)], [headFor(n)]]);
+    expect(await knownRows(n)).toEqual([`${n} ${headFor(n)}`]);
+  }, 60_000);
+});
+
+describe('CHAL1 N1: one definition of a placeholder head decides for the code and for 0013\'s CHECK', () => {
+  it('a real head that merely starts fc1d0001- is recorded, answered and imported; a head in the placeholder format is dropped by the code and refused by the CHECK', async () => {
+    const [a, b] = [fresh(), fresh()];
+    const u = await holder([a, b]);
+    const v4 = 'fc1d0001-1234-4abc-8def-0123456789ab';
+    known.set(a, v4);
+    known.set(b, headFor(b));
+    const res = ok(await u.getProducts({ refs: [phRef(a), phRef(b)] }));
+    expect(res.products.map((p) => p.headId).sort()).toEqual([v4, headFor(b)].sort());
+    expect(await knownRows(a, b)).toEqual([`${a} ${v4}`, `${b} ${headFor(b)}`].sort());
+    await sleep(1_100);
+    ok(await u.importMfcExport({ csvText: mfcCsv([row(a), row(b)]), exportDate: '2026-12-02' }));
+    known.delete(a);
+    // The other way: a head in the placeholder format (not a canonical id) is never recorded, and the CHECK refuses it.
+    const phShaped = 'fc1d0001-0000-8000-8000-000000000000';
+    expect(await recordKnown(db.app, u.userId, [[a, phShaped]])).toBe(0);
+    await expect(db.app.query('INSERT INTO mfc_known (mfc_id, head_id) VALUES ($1, $2)', [fresh(), phShaped])).rejects.toMatchObject({ code: '23514' });
+    await expect(db.app.query('INSERT INTO mfc_known (mfc_id, head_id) VALUES ($1, $2)', [fresh(), ph('mfc', '5')])).rejects.toMatchObject({ code: '23514' });
+    // The CHECK is the code's own pattern.
+    const def = (await db.admin.query<{ d: string }>("SELECT pg_get_constraintdef(oid) AS d FROM pg_constraint WHERE conname = 'mfc_known_head_real'")).rows[0]!.d;
+    expect(def).toContain(PH_FORMAT.source);
+  }, 60_000);
 });

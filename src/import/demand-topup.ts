@@ -166,22 +166,29 @@ async function topUpMember(deps: TopupDeps, client: SqlClient, userId: string, d
   const ask: DemandAsk[] = [];
   const learned = new Map<string, string>();
   try {
-    // Past the ids the spine knows, 500 at a time, until the day's quota is covered.
-    for (let at = 0; at < candidates.length && ask.length < left; at += TOPUP_LOOKUP_CHUNK) {
-      const chunk = candidates.slice(at, at + TOPUP_LOOKUP_CHUNK);
-      const heads = await resolveMfcIds(deps.spineRead, chunk.map((c) => c.id), now().toISOString());
-      counts.looked_up += chunk.length;
-      ask.push(...chunk.filter((c) => !heads.has(c.id)));
-      for (const [id, head] of heads) learned.set(id, head);
+    let lookup: unknown;
+    try {
+      // Past the ids the spine knows, 500 at a time, until the day's quota is covered.
+      for (let at = 0; at < candidates.length && ask.length < left; at += TOPUP_LOOKUP_CHUNK) {
+        const chunk = candidates.slice(at, at + TOPUP_LOOKUP_CHUNK);
+        const heads = await resolveMfcIds(deps.spineRead, chunk.map((c) => c.id), now().toISOString());
+        counts.looked_up += chunk.length;
+        ask.push(...chunk.filter((c) => !heads.has(c.id)));
+        for (const [id, head] of heads) learned.set(id, head);
+      }
+    } catch (err) {
+      // A later chunk failing: what the earlier ones learned is still recorded below (CHAL1 N7).
+      lookup = err;
     }
     // What the spine knows is kept (./known.ts), so it is never a candidate again: on the sweep's own
-    // connection, before the member's transaction, whose xid would join the rows to the member. Best
-    // effort: the top-up hands no head to any device, so INV-K does not rest on it; a failed write
-    // only means those ids are looked up again, and the member's demand is still queued.
+    // connection, before the member's transaction. Best effort: the top-up hands no head to any device,
+    // so INV-K does not rest on it; a failed write only means those ids are looked up again, and the
+    // member's demand is still queued.
     await recordKnown(client, userId, learned).catch((err: unknown) => {
       if (counts.known_failed === 0) deps.log.warn({ event: 'demand.topup.known_failed', ...errorCause(err) }, 'demand top-up could not record known ids');
       counts.known_failed += 1;
     });
+    if (lookup !== undefined) throw lookup;
     counts.added += await transaction(deps.db, async (tx) => {
       await boundLockWaits(tx, deps.lockTimeoutMs ?? LOCK_TIMEOUT_MS);
       await lockUser(tx, userId);

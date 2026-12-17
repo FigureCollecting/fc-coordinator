@@ -147,7 +147,7 @@ export function registerConnect(app: FastifyInstance, options: ConnectOptions): 
   const compareRoutes = createCompareRoutes(options);
   // The import's answers ride Push with the import's own key: one key mints and finds every copy. The
   // import's spine client tells an answer what a placeholder's id resolves to now.
-  const imports = options.import === undefined ? undefined : createImportHooks(options.import.occIdKey, options.import.spineRead, options.import.now);
+  const imports = options.import === undefined ? undefined : createImportHooks(options.import.occIdKey, options.import.spineRead, options.import.now, (level, fields, message) => app.log[level](fields, message));
   // Each Push's sync.push line goes to the app's logger, with the trace of the request it answered.
   const syncRoutes =
     options.sync === undefined

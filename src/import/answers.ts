@@ -25,6 +25,7 @@ import { decide, emptyEffect, finalKinds, keepEffect, keptByAnswer, keptEndedByR
 import { importOccId } from './occ.js';
 import type { SpineCatalog } from '../connect/catalog.js';
 import { knownHeads, recordKnown } from './known.js';
+import { errorCause } from '../platform/errorCause.js';
 import { aliasState, phOf } from './alias.js';
 import { ph, unph } from './placeholder.js';
 import { resolveMfcIds } from './resolve.js';
@@ -106,7 +107,15 @@ function listedWrites(listed: Listed, shown: Shown): Write[] {
 
 const isKind = (s: string | undefined): s is Kind => (KINDS as readonly (string | undefined)[]).includes(s);
 
-export function createImportHooks(occIdKey: Uint8Array | null, spineRead: SpineCatalog | null = null, now: () => Date = () => new Date()): ImportHooks {
+/** Where an answer's known-ids write failure is logged: its cause only (../platform/errorCause.ts). */
+export type AnswersLog = (level: 'warn', fields: Record<string, unknown>, message: string) => void;
+
+export function createImportHooks(
+  occIdKey: Uint8Array | null,
+  spineRead: SpineCatalog | null = null,
+  now: () => Date = () => new Date(),
+  log: AnswersLog = () => {},
+): ImportHooks {
   return {
     async prepare(db, userId, facetKeys) {
       const out = new Map<string, readonly string[]>();
@@ -125,22 +134,23 @@ export function createImportHooks(occIdKey: Uint8Array | null, spineRead: SpineC
         if (phIds.size > 0) phIdsOf.set(S, phIds);
       }
       if (phIdsOf.size === 0) return out;
-      // What the coordinator knows (./known.ts) first, then ONE lookup for the rest (200 ids a spine call,
-      // CHAL2 S-b). The spine down: what it knows alone (CHAL2 S-a). By INV-K no device holds R for a
-      // ph(N) mfc_known lacks, so the group a device sees is decided either way.
+      // Each placeholder's group: ph(N), the head mfc_known names (./known.ts) and the head the spine names
+      // NOW (CHAL1 S1: a known head the spine has since moved is not enough), with ONE lookup for every id
+      // of the Push (200 ids a spine call, CHAL2 S-b). The spine down: what the coordinator knows alone
+      // (CHAL2 S-a); by INV-K no device holds R for a ph(N) mfc_known lacks.
       const all = [...new Set([...phIdsOf.values()].flatMap((s) => [...s]))];
-      const real = await knownHeads(db, all);
+      const known = await knownHeads(db, all);
       let fresh = new Map<string, string>();
       try {
-        fresh = await resolveMfcIds(spineRead, all.filter((id) => !real.has(id)), now().toISOString());
+        fresh = await resolveMfcIds(spineRead, all, now().toISOString());
       } catch {
         // Unavailable: decided from mfc_known.
       }
-      for (const [id, hd] of fresh) real.set(id, hd);
-      // What the lookup learned is kept for the member's own placeholders; a failed write changes no answer.
-      await recordKnown(db, userId, fresh).catch(() => 0);
+      // What the lookup learned is kept for the member's own placeholders; a failed write changes no
+      // answer, and is logged by its cause only (CHAL1 N7).
+      await recordKnown(db, userId, fresh).catch((err: unknown) => log('warn', { event: 'answers.known_failed', ...errorCause(err) }, 'answer lookup could not record known ids'));
       for (const [S, phIds] of phIdsOf) {
-        const heads = [...phIds].flatMap((id) => [ph('mfc', id), ...(real.has(id) ? [real.get(id)!] : [])]);
+        const heads = [...phIds].flatMap((id) => [ph('mfc', id), ...[known.get(id), fresh.get(id)].filter((hd): hd is string => hd !== undefined)]);
         out.set(S, [...new Set(heads)].filter((hd) => hd !== S));
       }
       return out;
