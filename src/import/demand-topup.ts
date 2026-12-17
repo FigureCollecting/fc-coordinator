@@ -49,16 +49,34 @@
 //     written; the next sweep tries again.
 //   - Stopping (SIGTERM): no member is started after it; one in its transaction finishes.
 //   - Logs ONE line of counts. Never an id, a member or a title.
+//
+// SWEEP V2 (U3-5), on when dispatchPerHour is set (server.ts always sets it: DEMAND_DISPATCH_PER_HOUR):
+//   1. CLOSE-FIRST AND RETRIES first (./demand-close.ts). The spine down or unreadable: the sweep stops
+//      there, having written nothing, and logs its one line at warn; the next sweep recovers.
+//   2. The daily top-up above, unchanged.
+//   3. WORK-CONSERVING RELEASE, only after a clean step 1: when fewer than one hour of dispatch
+//      (dispatchPerHour) rows are pending, the queue is filled up to two hours. The extra goes to the
+//      members whose day's quota row is FULL (released at least the daily quota, below 20,000: a
+//      member whose top-up found fewer than the quota has nothing left to ask), in member id order,
+//      split evenly: each gets ceil(left / members left), so what one cannot use passes to the next.
+//      Each member's extra is their own placeholders not queued and not in mfc_known, Owned first,
+//      then Ordered, then Wished, then import and id order; the spine is asked about them outside any
+//      transaction, then ONE short transaction under the member's lock records them (recordDemand,
+//      quota = released + share, never above 20,000 a day, MAX_DEMAND_DAILY_QUOTA and 0012's CHECK).
+//      The step reads import_demand_quota (today's and yesterday's rows only) and the pick's partial
+//      index, never every member's row bases.
 import type { SpineCatalog } from '../connect/catalog.js';
 import { errorCause } from '../platform/errorCause.js';
 import { boundLockWaits, lockUser, transaction, type SqlClient, type SyncPool } from '../sync/store.js';
-import { DEFAULT_DEMAND_DAILY_QUOTA, recordDemand, type DemandAsk } from './demand.js';
+import { DEFAULT_DEMAND_DAILY_QUOTA, MAX_DEMAND_DAILY_QUOTA, recordDemand, type DemandAsk } from './demand.js';
+import { DEFAULT_DISPATCH_LOCK_WAIT_MS, closeDemand, type CloseCounts } from './demand-close.js';
 import { DISPATCH_LOCK_KEY } from './demand-dispatch.js';
 import { recordKnown } from './known.js';
 import { PH_HIGH, PH_LOW, isPlaceholderOf } from './placeholder.js';
 import { resolveMfcIds } from './resolve.js';
 
-export const DEFAULT_TOPUP_EVERY_MS = 3_600_000;
+/** Every 15 minutes (U3-5): the daily top-up is once a member-day whatever the interval; close-first and the extra release need the pace. */
+export const DEFAULT_TOPUP_EVERY_MS = 900_000;
 const MIN_EVERY_MS = 60_000;
 const MAX_EVERY_MS = 86_400_000;
 /** Due members one query of a sweep fetches; a sweep runs batches until none is due. */
@@ -72,6 +90,12 @@ export const TOPUP_LOCK_KEY = (BigInt(DISPATCH_LOCK_KEY) + 1n).toString();
 const LOCK_TIMEOUT_MS = 5_000;
 
 const DAY = "coalesce($1::date, (now() AT TIME ZONE 'UTC')::date)";
+/**
+ * The database's UTC day, read ONCE at the start of a sweep and passed to every step (CHAL1 S2): a
+ * sweep running at midnight then writes all its quota rows on the day it read, never a next-day row
+ * the next day's top-up would take for a full one.
+ */
+export const SWEEP_DAY = "SELECT to_char((now() AT TIME ZONE 'UTC')::date, 'YYYY-MM-DD') AS day";
 /** Below every member id: the first batch's keyset. */
 const FIRST_MEMBER = '00000000-0000-0000-0000-000000000000';
 
@@ -82,7 +106,7 @@ export class TopupConfigError extends Error {
   }
 }
 
-/** DEMAND_TOPUP_EVERY_MS: unset or blank = one hour; 0 = off; otherwise one minute to one day. */
+/** DEMAND_TOPUP_EVERY_MS: unset or blank = 15 minutes; 0 = off; otherwise one minute to one day. */
 export function topupEveryMs(env: Record<string, string | undefined>): number {
   const raw = (env['DEMAND_TOPUP_EVERY_MS'] ?? '').trim();
   if (raw === '') return DEFAULT_TOPUP_EVERY_MS;
@@ -105,15 +129,19 @@ export interface TopupDeps {
   lockTimeoutMs?: number;
   /** The spine's now_iso. */
   now?: () => Date;
-  /** The UTC day "YYYY-MM-DD" (tests); unset = the database's own. */
+  /** The UTC day "YYYY-MM-DD" (tests); unset = the database's own, read once a sweep (SWEEP_DAY). */
   day?: () => string;
   /** The member's daily quota (DEMAND_DAILY_QUOTA, the import's); unset = the default. */
   quota?: number;
   /** True once the process is stopping. */
   stopping?: () => boolean;
+  /** DEMAND_DISPATCH_PER_HOUR (./demand-close.ts). Unset = the sweep v2 is off (steps 1 and 3; only tests of the earlier sweep leave it out). */
+  dispatchPerHour?: number;
+  /** How long step 1 waits for the dispatch run's lock or a row an import holds; unset = 15 s. */
+  dispatchLockWaitMs?: number;
 }
 
-export interface TopupCounts {
+export interface TopupCounts extends CloseCounts {
   members: number;
   looked_up: number;
   added: number;
@@ -121,6 +149,9 @@ export interface TopupCounts {
   /** Members whose known ids could not be recorded (./known.ts); they were topped up all the same. */
   known_failed: number;
   stopped: 'none' | 'busy' | 'shutdown';
+  /** Step 3: members given an extra release, and the ids it queued. */
+  extra_members: number;
+  extra_added: number;
 }
 
 const DUE = `SELECT u.id FROM app_user u
@@ -142,27 +173,51 @@ const CANDIDATES = `WITH b AS (
   SELECT w.mfc_id, w.head, w.kind FROM w
   ORDER BY w.r >= $4, CASE w.kind WHEN 'owned' THEN 0 WHEN 'ordered' THEN 1 ELSE 2 END, w.r`;
 const LEFT = `SELECT released FROM import_demand_quota WHERE user_id = $2 AND day = ${DAY}`;
+/**
+ * Step 3's candidates: the member's placeholders not queued and not known, by class, then import and
+ * id. $4 = how many. Each is probed by primary key (a scalar subquery the planner cannot turn into a
+ * hash anti-join), so the cost follows the member's rows, never the size of mfc_demand or mfc_known,
+ * which only grow (a resolved row stays).
+ */
+export const EXTRA_CANDIDATES = `SELECT b.mfc_id, b.head_id::text AS head, b.kind FROM import_row_base b
+  WHERE b.user_id = $1 AND b.head_id BETWEEN $2::uuid AND $3::uuid
+    AND (SELECT 1 FROM mfc_demand d WHERE d.mfc_id = b.mfc_id) IS NULL
+    AND (SELECT 1 FROM mfc_known k WHERE k.mfc_id = b.mfc_id) IS NULL
+  ORDER BY CASE b.kind WHEN 'owned' THEN 0 WHEN 'ordered' THEN 1 ELSE 2 END, b.import_number, b.mfc_id
+  LIMIT $4`;
+/** Pending rows, counted up to $1 in the pick's order, so the pick's partial index serves it (the step only asks "under an hour?"). */
+export const PENDING = "SELECT count(*)::integer AS n FROM (SELECT 1 FROM mfc_demand WHERE state = 'pending' ORDER BY first_requested_on + 2 * priority, mfc_id LIMIT $1) p";
+/** Members whose day is full: released at least the daily quota ($2) and below the member cap ($3). */
+export const FULL = `SELECT user_id FROM import_demand_quota WHERE day = ${DAY} AND released >= $2 AND released < $3 ORDER BY user_id`;
 
-/** The sweep's one log line: counts only, at warn when a member was skipped. */
-function report(log: TopupLog, counts: TopupCounts): TopupCounts {
-  const line = { event: 'demand.topup', ...counts };
-  if (counts.skipped > 0) log.warn(line, 'demand top-up sweep skipped members');
+/** The sweep's one log line: counts only (and a failed step 1's error name and SQLSTATE), at warn when anything was skipped or failed. */
+function report(log: TopupLog, counts: TopupCounts, cause?: unknown): TopupCounts {
+  const line = { event: 'demand.topup', ...counts, ...(cause !== undefined ? errorCause(cause) : {}) };
+  if (counts.close !== 'off' && counts.close !== 'done') log.warn(line, 'demand sweep could not close or retry');
+  else if (counts.skipped > 0) log.warn(line, 'demand top-up sweep skipped members');
   else if (counts.known_failed > 0) log.warn(line, 'demand top-up sweep could not record known ids');
   else log.info(line, 'demand top-up sweep');
   return counts;
 }
 
-/** One member's day: the window's candidates, the spine outside any transaction, then one short transaction. */
-async function topUpMember(deps: TopupDeps, client: SqlClient, userId: string, day: string | null, counts: TopupCounts): Promise<void> {
+/**
+ * One member's day: the window's candidates, the spine outside any transaction, then one short
+ * transaction. With `extra` (step 3): up to that many more today, from EXTRA_CANDIDATES, never past
+ * the member cap. Returns the ids it queued.
+ */
+async function topUpMember(deps: TopupDeps, client: SqlClient, userId: string, day: string | null, counts: TopupCounts, extra?: number): Promise<number> {
   const now = deps.now ?? (() => new Date());
-  const quota = deps.quota ?? DEFAULT_DEMAND_DAILY_QUOTA;
+  const daily = deps.quota ?? DEFAULT_DEMAND_DAILY_QUOTA;
+  const used = (await client.query<{ released: number }>(LEFT, [day, userId])).rows[0]?.released ?? 0;
+  const quota = extra === undefined ? daily : Math.min(MAX_DEMAND_DAILY_QUOTA, used + extra);
+  const left = quota - used;
   const candidates: DemandAsk[] = (
-    await client.query<{ mfc_id: string; head: string; kind: DemandAsk['kind'] }>(CANDIDATES, [userId, PH_LOW, PH_HIGH, Math.max(TOPUP_LOOKUP_CAP, quota), day])
+    extra === undefined
+      ? await client.query<{ mfc_id: string; head: string; kind: DemandAsk['kind'] }>(CANDIDATES, [userId, PH_LOW, PH_HIGH, Math.max(TOPUP_LOOKUP_CAP, quota), day])
+      : await client.query<{ mfc_id: string; head: string; kind: DemandAsk['kind'] }>(EXTRA_CANDIDATES, [userId, PH_LOW, PH_HIGH, Math.max(TOPUP_LOOKUP_CAP, left)])
   ).rows
     .filter((r) => isPlaceholderOf(r.head, r.mfc_id))
     .map((r) => ({ id: r.mfc_id, kind: r.kind }));
-  const used = (await client.query<{ released: number }>(LEFT, [day, userId])).rows[0]?.released ?? 0;
-  const left = quota - used;
   const ask: DemandAsk[] = [];
   const learned = new Map<string, string>();
   try {
@@ -189,31 +244,82 @@ async function topUpMember(deps: TopupDeps, client: SqlClient, userId: string, d
       counts.known_failed += 1;
     });
     if (lookup !== undefined) throw lookup;
-    counts.added += await transaction(deps.db, async (tx) => {
+    const added = await transaction(deps.db, async (tx) => {
       await boundLockWaits(tx, deps.lockTimeoutMs ?? LOCK_TIMEOUT_MS);
       await lockUser(tx, userId);
       // Cut to what is left in THIS order, before recordDemand's class sort can put a later
       // window's Owned id ahead of the starting window's Wished one (head of this file).
       return recordDemand(tx, userId, ask.slice(0, Math.max(0, left)), quota, day, true);
     });
+    if (extra === undefined) counts.added += added;
+    else counts.extra_added += added;
+    return added;
   } catch (err) {
     // The spine unavailable, the member's lock held past the timeout, or a fault: nothing was written.
     // The first skip of a sweep says why, by name and SQLSTATE only, never the member (COORD-500-CAUSE).
     if (counts.skipped === 0) deps.log.warn({ event: 'demand.topup.skipped', ...errorCause(err) }, 'demand top-up skipped a member');
     counts.skipped += 1;
+    return 0;
+  }
+}
+
+/** Step 3 (head of this file): fill a short queue up to two hours, split evenly over the members whose day is full. */
+async function releaseExtra(deps: TopupDeps, client: SqlClient, day: string | null, counts: TopupCounts, perHour: number, stopping: () => boolean): Promise<void> {
+  // A daily quota of 0 releases nothing, the extra included (CHAL1 S3).
+  if (perHour === 0 || (deps.quota ?? DEFAULT_DEMAND_DAILY_QUOTA) === 0) return;
+  const pending = (await client.query<{ n: number }>(PENDING, [perHour])).rows[0]?.n ?? 0;
+  if (pending >= perHour) return;
+  let remaining = 2 * perHour - pending;
+  const members = (await client.query<{ user_id: string }>(FULL, [day, deps.quota ?? DEFAULT_DEMAND_DAILY_QUOTA, MAX_DEMAND_DAILY_QUOTA])).rows.map((r) => r.user_id);
+  for (let i = 0; i < members.length && remaining > 0; i += 1) {
+    if (stopping()) {
+      counts.stopped = 'shutdown';
+      return;
+    }
+    counts.extra_members += 1;
+    remaining -= await topUpMember(deps, client, members[i]!, day, counts, Math.ceil(remaining / (members.length - i)));
   }
 }
 
 /** One sweep: see the head of this file. */
 export async function sweepDemand(deps: TopupDeps): Promise<TopupCounts> {
-  const counts: TopupCounts = { members: 0, looked_up: 0, added: 0, skipped: 0, known_failed: 0, stopped: 'none' };
-  const day = deps.day?.() ?? null;
+  const counts: TopupCounts = {
+    members: 0,
+    looked_up: 0,
+    added: 0,
+    skipped: 0,
+    known_failed: 0,
+    stopped: 'none',
+    close: 'off',
+    close_looked_up: 0,
+    closed: 0,
+    retried: 0,
+    exhausted: 0,
+    extra_members: 0,
+    extra_added: 0,
+  };
   const stopping = deps.stopping ?? (() => false);
+  const perHour = deps.dispatchPerHour;
   const client = await deps.db.connect();
   try {
     const [lock] = (await client.query<{ got: boolean }>('SELECT pg_try_advisory_lock($1) AS got', [TOPUP_LOCK_KEY])).rows;
     if (lock?.got !== true) return report(deps.log, { ...counts, stopped: 'busy' });
     try {
+      const day = deps.day?.() ?? (await client.query<{ day: string }>(SWEEP_DAY)).rows[0]!.day;
+      let cause: unknown;
+      if (perHour !== undefined) {
+        const step = await closeDemand(client, {
+          db: deps.db,
+          spineRead: deps.spineRead,
+          perHour,
+          now: (deps.now ?? (() => new Date()))(),
+          lockWaitMs: deps.dispatchLockWaitMs ?? DEFAULT_DISPATCH_LOCK_WAIT_MS,
+        });
+        Object.assign(counts, step.counts);
+        cause = step.cause;
+        // The spine down: every member would be skipped and no extra id could be checked. One line, nothing written.
+        if (counts.close === 'spine_unavailable') return report(deps.log, counts, cause);
+      }
       // Keyset batches in member id order: each member at most once a sweep, a skipped one included.
       let after = FIRST_MEMBER;
       for (let batch = TOPUP_MEMBERS_PER_BATCH; batch === TOPUP_MEMBERS_PER_BATCH && counts.stopped === 'none'; ) {
@@ -229,7 +335,8 @@ export async function sweepDemand(deps: TopupDeps): Promise<TopupCounts> {
           await topUpMember(deps, client, userId, day, counts);
         }
       }
-      return report(deps.log, counts);
+      if (perHour !== undefined && counts.close === 'done' && counts.stopped === 'none') await releaseExtra(deps, client, day, counts, perHour, stopping);
+      return report(deps.log, counts, cause);
     } finally {
       await client.query('SELECT pg_advisory_unlock($1)', [TOPUP_LOCK_KEY]);
     }

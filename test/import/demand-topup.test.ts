@@ -133,10 +133,10 @@ async function unseed(userIds: readonly string[]): Promise<void> {
 const askedOf = (mine: ReadonlySet<string>, from: number) => asked.slice(from).filter((id) => mine.has(id)).length;
 
 describe('the knob', () => {
-  it('DEMAND_TOPUP_EVERY_MS: default an hour, 0 is off, otherwise one minute to one day', () => {
-    expect(DEFAULT_TOPUP_EVERY_MS).toBe(3_600_000);
-    expect(topupEveryMs({})).toBe(3_600_000);
-    expect(topupEveryMs({ DEMAND_TOPUP_EVERY_MS: ' ' })).toBe(3_600_000);
+  it('DEMAND_TOPUP_EVERY_MS: default 15 minutes (U3-5: the sweep v2), 0 is off, otherwise one minute to one day', () => {
+    expect(DEFAULT_TOPUP_EVERY_MS).toBe(900_000);
+    expect(topupEveryMs({})).toBe(900_000);
+    expect(topupEveryMs({ DEMAND_TOPUP_EVERY_MS: ' ' })).toBe(900_000);
     expect(topupEveryMs({ DEMAND_TOPUP_EVERY_MS: '0' })).toBe(0);
     expect(topupEveryMs({ DEMAND_TOPUP_EVERY_MS: '60000' })).toBe(60_000);
     expect(topupEveryMs({ DEMAND_TOPUP_EVERY_MS: '86400000' })).toBe(86_400_000);

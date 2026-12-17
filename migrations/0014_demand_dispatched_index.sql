@@ -1,0 +1,23 @@
+-- migrate: no-transaction
+-- ============================================================================
+-- 0014_demand_dispatched_index.sql — the index the API's demand sweep reads sent rows by (IMPORT-FILL U3-5).
+--
+--   mfc_demand_dispatched_idx   rows in state 'dispatched' by dispatched_at, then id. The sweep
+--                               (src/import/demand-close.ts) reads it three ways: the sent rows past
+--                               6 hours, newest first (close-first); the rows whose next send or end
+--                               is due (7 days after send 1, 23 after send 2, 7 after send 3), oldest
+--                               first; and its UPDATE re-checks them by id. Partial: a resolved or
+--                               exhausted row leaves it, so it holds only what is in flight.
+--
+-- NO COLUMN, NO DATE, NO INSTANT, NO MEMBER: an index on columns 0011 already holds. dispatched_at is
+-- the dispatch run's clock (0011), never an import's. The sweep's retry, end and close states use 0011's
+-- reserved values ('resolved', 'exhausted'), so no constraint changes.
+--
+-- NO TRANSACTION (first line): scripts/migrate.sh applies this file statement by statement, the only
+-- way CREATE INDEX CONCURRENTLY runs, so the build blocks no import's or dispatch run's writes. It is
+-- re-runnable (IF NOT EXISTS), and the runner refuses to record it while the index is INVALID (exit 7).
+--
+-- ROLLBACK: the image only. Older code never names the index; the planner may use it for nothing else.
+-- ============================================================================
+
+CREATE INDEX CONCURRENTLY IF NOT EXISTS mfc_demand_dispatched_idx ON mfc_demand (dispatched_at, mfc_id) WHERE state = 'dispatched';
