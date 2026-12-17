@@ -14,6 +14,7 @@ import { GetProductsResponseSchema } from '@figurecollecting/ingest-contract/rea
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { sweepDemand } from '../../src/import/demand-topup.js';
 import { placeholdersOfKnown } from '../../src/import/known.js';
+import { KNOWN_PASSES } from '../../src/import/service.js';
 import { ph } from '../../src/import/placeholder.js';
 import { SpineReadClient } from '../../src/spine/spineReadClient.js';
 import type { SqlClient } from '../../src/sync/store.js';
@@ -299,6 +300,114 @@ describe('D3: the import records what it resolves, for the member\'s own placeho
     await holder([], [b]);
     expect(await knownRows(b)).toEqual([]);
   });
+});
+
+/** Hold the member's write lock (the one every import and Push takes) in an open admin transaction. */
+async function holdUserLock(userId: string) {
+  const holder = await db.admin.connect();
+  await holder.query('BEGIN');
+  await holder.query('SELECT pg_advisory_xact_lock($1, hashtext($2))', [0x73796e63, userId]);
+  return holder;
+}
+/** Until some session waits on an advisory lock: the import has looked up and pre-written by then. */
+async function lockWaited(): Promise<void> {
+  for (let i = 0; i < 200; i += 1) {
+    const { rows } = await db.admin.query<{ n: string }>("SELECT count(*) AS n FROM pg_locks WHERE locktype = 'advisory' AND NOT granted");
+    if (rows[0]!.n !== '0') return;
+    await sleep(20);
+  }
+  throw new Error('the import never waited on the member lock');
+}
+const memberRows = async (userId: string) =>
+  (
+    await db.admin.query<{ r: string }>(
+      `SELECT (SELECT count(*) FROM import_run WHERE user_id = $1) || ' runs ' || (SELECT count(*) FROM feed_event WHERE user_id = $1) || ' events ' ||
+              (SELECT count(*) FROM import_row_base WHERE user_id = $1) || ' bases ' || (SELECT count(*) FROM import_frame WHERE user_id = $1) || ' frames' AS r`,
+      [userId],
+    )
+  ).rows[0]!.r;
+
+describe('the import\'s pre-write: a race, and failures before and after it', () => {
+  it('RACE: a placeholder base committed between the pre-write and the lock is recorded before the import maps it to R', async () => {
+    const n = fresh();
+    const hit = fresh();
+    const u = await holder([], [hit]);
+    known.set(n, headFor(n));
+    const lock = await holdUserLock(u.userId);
+    let importing: ReturnType<SyncCaller['importMfcExport']>;
+    try {
+      importing = u.importMfcExport({ csvText: mfcCsv([row(n), row(hit)]), exportDate: '2026-12-02' });
+      await lockWaited();
+      // Another import of the member, which looked n up before the spine knew it, commits ph(n) as its row base.
+      await lock.query("INSERT INTO import_row_base (user_id, mfc_id, head_id, kind, count, fields, import_number) VALUES ($1, $2, $3, 'owned', 1, '{}', 1)", [u.userId, n, ph('mfc', n)]);
+      await lock.query('COMMIT');
+    } finally {
+      lock.release();
+    }
+    ok(await importing);
+    expect(await knownRows(n)).toEqual([`${n} ${headFor(n)} true`]);
+  }, 60_000);
+
+  it('a pre-write that never lands (a trigger drops the row): UNAVAILABLE after KNOWN_PASSES passes, nothing of the member written', async () => {
+    const a = fresh();
+    const u = await holder([a]);
+    known.set(a, headFor(a));
+    const before = await memberRows(u.userId);
+    const calls0 = calls;
+    await db.admin.query('CREATE FUNCTION u34_drop() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$');
+    await db.admin.query('CREATE TRIGGER u34_drop BEFORE INSERT ON mfc_known FOR EACH ROW EXECUTE FUNCTION u34_drop()');
+    let res;
+    try {
+      res = await u.importMfcExport({ csvText: mfcCsv([row(a)]), exportDate: '2026-12-02' });
+    } finally {
+      await db.admin.query('DROP TRIGGER u34_drop ON mfc_known');
+      await db.admin.query('DROP FUNCTION u34_drop()');
+    }
+    expect(res.ok ? 'ok' : res.code).toBe('unavailable');
+    expect(calls - calls0).toBe(KNOWN_PASSES);
+    expect(await memberRows(u.userId)).toBe(before);
+    expect(await knownRows(a)).toEqual([]);
+  }, 60_000);
+
+  it('the pre-write fails: an import that resolves a placeholder fails whole and writes nothing; one with no placeholder is not touched', async () => {
+    const a = fresh();
+    const hit = fresh();
+    const u = await holder([a], [hit]);
+    const plain = await holder([], [fresh()]);
+    known.set(a, headFor(a));
+    const before = await memberRows(u.userId);
+    await db.admin.query('REVOKE INSERT, UPDATE ON mfc_known FROM coordinator');
+    let failed;
+    let other;
+    try {
+      failed = await u.importMfcExport({ csvText: mfcCsv([row(a), row(hit)]), exportDate: '2026-12-02' });
+      other = await plain.importMfcExport({ csvText: mfcCsv([row(hit)]), exportDate: '2026-12-02' });
+    } finally {
+      await db.admin.query('GRANT INSERT, UPDATE ON mfc_known TO coordinator');
+    }
+    expect(failed.ok ? 'ok' : failed.code).toBe('internal');
+    expect(await memberRows(u.userId)).toBe(before);
+    expect(await knownRows(a)).toEqual([]);
+    expect(other.ok).toBe(true);
+  }, 60_000);
+
+  it('the pre-write lands and the import then fails (its lock wait times out): the known row stays, nothing of the member is written', async () => {
+    const a = fresh();
+    const u = await holder([a]);
+    known.set(a, headFor(a));
+    const before = await memberRows(u.userId);
+    const lock = await holdUserLock(u.userId);
+    let res;
+    try {
+      res = await u.importMfcExport({ csvText: mfcCsv([row(a)]), exportDate: '2026-12-02' });
+    } finally {
+      await lock.query('ROLLBACK');
+      lock.release();
+    }
+    expect(res.ok ? 'ok' : res.code).toBe('unavailable');
+    expect(await knownRows(a)).toEqual([`${a} ${headFor(a)} true`]);
+    expect(await memberRows(u.userId)).toBe(before);
+  }, 60_000);
 });
 
 describe('D4 (CHAL2 P1): the spine down, an answer on a placeholder item is decided from what the coordinator knows', () => {
