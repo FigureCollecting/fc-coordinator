@@ -47,7 +47,6 @@ export async function recordKnown(db: SqlClient, userId: string, pairs: Iterable
 
 /** The head mfc_known names for each of `ids` it holds. */
 export async function knownHeads(db: SqlClient, ids: readonly string[]): Promise<Map<string, string>> {
-  if (ids.length === 0) return new Map();
   const { rows } = await db.query<{ mfc_id: string; head_id: string }>('SELECT mfc_id, head_id::text AS head_id FROM mfc_known WHERE mfc_id = ANY($1::text[])', [ids]);
   return new Map(rows.map((r) => [r.mfc_id, r.head_id]));
 }

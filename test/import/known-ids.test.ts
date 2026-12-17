@@ -13,6 +13,7 @@ import { PushOutcome, SyncOp, canonicalVersion, type SyncEvent } from '@figureco
 import { GetProductsResponseSchema } from '@figurecollecting/ingest-contract/read';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { sweepDemand } from '../../src/import/demand-topup.js';
+import { placeholdersOfKnown } from '../../src/import/known.js';
 import { ph } from '../../src/import/placeholder.js';
 import { SpineReadClient } from '../../src/spine/spineReadClient.js';
 import type { SqlClient } from '../../src/sync/store.js';
@@ -228,9 +229,12 @@ describe('D2 INV-K: GetProducts records N -> R before it answers with card R for
     const hit = fresh();
     const u = await holder([a, miss], [hit]);
     known.set(a, headFor(a));
+    // An (mfc, id) ref off the dispatch shape can name no placeholder: its card is answered, nothing asked.
+    known.set('0831', headFor('0831'));
     const before = knownQueries;
     ok(await u.getProducts({ refs: [headRef(headFor(hit))] }));
     ok(await u.getProducts({ refs: [phRef(miss), mfcRef(miss)] }));
+    expect(ok(await u.getProducts({ refs: [mfcRef('0831')] })).products.map((p) => p.headId)).toEqual([headFor('0831')]);
     expect(knownQueries - before).toBe(0);
     ok(await u.getProducts({ refs: [phRef(a)] }));
     expect(knownQueries - before).toBe(1);
@@ -251,6 +255,26 @@ describe('D2 INV-K: GetProducts records N -> R before it answers with card R for
     ok(await u.getProducts({ refs: [phRef(a)] }));
     const r = await db.admin.query<{ r: string }>("SELECT head_id || ' ' || (checked_on - learned_on) AS r FROM mfc_known WHERE mfc_id = $1", [a]);
     expect(r.rows[0]!.r).toBe(`${headFor(`${a}-merged`)} 3`);
+  });
+});
+
+describe('placeholdersOfKnown: Push\'s mapping from a real head to the member\'s placeholders', () => {
+  it('two ids the spine merged into one R give both placeholders; a base naming another id\'s placeholder, another member\'s base, a placeholder or junk head give none', async () => {
+    const u = await SyncCaller.enrol(h);
+    const other = await SyncCaller.enrol(h);
+    const [n1, n2, n3, n4] = [fresh(), fresh(), fresh(), fresh()];
+    const R = headFor(`${n1}-merged`);
+    await db.admin.query('INSERT INTO app_user (id) VALUES ($1), ($2) ON CONFLICT DO NOTHING', [u.userId, other.userId]);
+    const base = (user: string, id: string, head: string) =>
+      db.admin.query("INSERT INTO import_row_base (user_id, mfc_id, head_id, kind, count, fields, import_number) VALUES ($1, $2, $3, 'owned', 1, '{}', 1)", [user, id, head]);
+    await base(u.userId, n1, ph('mfc', n1));
+    await base(u.userId, n2, ph('mfc', n2));
+    await base(u.userId, n3, ph('mfc', n4));
+    await base(other.userId, n4, ph('mfc', n4));
+    for (const id of [n1, n2, n3, n4]) await db.admin.query('INSERT INTO mfc_known (mfc_id, head_id) VALUES ($1, $2)', [id, R]);
+    const got = await placeholdersOfKnown(db.app, u.userId, [R, R, ph('mfc', n1), 'not-a-uuid']);
+    expect([...got].map(([r, phs]) => [r, [...phs].sort()])).toEqual([[R, [ph('mfc', n1), ph('mfc', n2)].sort()]]);
+    expect(await placeholdersOfKnown(db.app, u.userId, [ph('mfc', n1), 'not-a-uuid'])).toEqual(new Map());
   });
 });
 
