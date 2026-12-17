@@ -379,7 +379,7 @@ describe('A7 (U3-4, CHAL2 S-a): the spine unreachable at answer time', () => {
     expect(up.seen.outcomes).toEqual(['APPLIED', 'APPLIED']);
     // TAKE counts the member's copy under R toward MFC's Count 1, so it makes no new copy: one owned,
     // the spine up or down (were R left out of the group, TAKE would add an MFC copy: two).
-    expect(up.seen.a.owned).toBe(1);
+    expect(up.seen.a).toMatchObject({ owned: 1 });
     expect(down.seen).toEqual(up.seen);
     // a is known: nothing is asked of the spine, up or down.
     expect([up.asked, down.asked]).toEqual([0, 0]);
