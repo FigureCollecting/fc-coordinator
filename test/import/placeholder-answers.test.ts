@@ -424,3 +424,50 @@ describe('CHAL1 S1: the spine up, an answer uses its fresh head, not only the kn
     expect(shown(all, [R2, headFor(a), ph('mfc', a)])).toMatchObject({ owned: 1 });
   }, 240_000);
 });
+
+describe('U2-TWIN-800 (U3-5): a field TAKE after the learn is MFC\'s last statement for the whole figure', () => {
+  it('an app wishability under ph(a), the learn, MFC changes it (item), TAKE, then MFC changes it and the Count again: as the twin, no second item', async () => {
+    const run = async (twin: boolean) => {
+      const u = await SyncCaller.enrol(h);
+      const a = fresh();
+      if (twin) known.set(a, headFor(a));
+      const { cursor } = await drain(u);
+      ok(await u.importMfcExport({ csvText: mfcCsv([row(a, { count: '2', wishability: '5' })]), exportDate: '2026-12-01' }));
+      // A LATE edit (its basis is before the import, seed 800's `field(late)`), where the app shows the
+      // figure: ph(a) before the learn (the twin: R). It revises import 1: an item on the figure, and its
+      // row base is held by the item, so the next import names a under R (no ph base left).
+      ok(await u.push({ clientId: randomUUID(), events: [edit(u, `uf/${twin ? headFor(a) : ph('mfc', a)}/wishability`, { wishability: 3 }, cursor)] }));
+      known.set(a, headFor(a));
+      // INV-K: the device gets card R for ph(a) only through GetProducts, which records a -> R.
+      ok(await u.getProducts({ refs: [{ ref: { case: 'headId', value: ph('mfc', a) } }] }));
+      await sleep(1_100);
+      const second = ok(await u.importMfcExport({ csvText: mfcCsv([row(a, { count: '2', wishability: '2' })]), exportDate: '2026-12-02' }));
+      const item = second.review.flatMap((g) => g.items)[0];
+      await sleep(1_100);
+      const { cursor: c2 } = await drain(u);
+      const ans = ok(await u.push({ clientId: randomUUID(), events: [edit(u, `res/mfc/${item?.headId ?? 'none'}`, { item: 'figure', rev: item?.rev ?? 'none', choice: 'take' }, c2)] }));
+      await sleep(1_100);
+      const third = ok(await u.importMfcExport({ csvText: mfcCsv([row(a, { count: '1', wishability: '0' })]), exportDate: '2026-12-03' }));
+      const all = fold((await drain(u)).events);
+      const heads = [headFor(a), ph('mfc', a)];
+      let wish: SyncEvent | undefined;
+      for (const hd of heads) {
+        const e = all.get(`uf/${hd}/wishability`);
+        if (e !== undefined && (wish === undefined || compareVersion(e.version, wish.version) > 0)) wish = e;
+      }
+      return {
+        raised: second.conflictsRaised,
+        answer: ans.results.map((r) => PushOutcome[r.outcome]),
+        third: { ...ic(third), review: third.review.length },
+        fig: { ...shown(all, heads), wishability: payloadOf<{ wishability: number }>(wish)?.wishability ?? null },
+      };
+    };
+    const T = await run(true);
+    const P = await run(false);
+    expect(T).toMatchObject({ raised: 1, answer: ['APPLIED'], third: { conflictsRaised: 0, keptNewer: 0, review: 0 }, fig: { owned: 1, wishability: null } });
+    expect.soft(P.raised).toEqual(T.raised);
+    expect.soft(P.answer).toEqual(T.answer);
+    expect.soft(P.third, 'the import after the TAKE').toEqual(T.third);
+    expect.soft(P.fig, 'the figure at the end').toEqual(T.fig);
+  }, 240_000);
+});

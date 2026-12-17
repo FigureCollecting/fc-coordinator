@@ -229,7 +229,13 @@ export function createImportHooks(
           rows: exp.map(headOfRow),
           rowsGone: lackedRows(exp, baseRows).map((r) => r.id),
           copies: bases.copyBases,
-          fields: [...bases.fieldBases].map(([field, value]) => ({ head: S, field, value })),
+          // The answer is MFC's last statement for the WHOLE figure (U2-TWIN-800): a base another head
+          // of the group holds for the field is replaced too. Left as it was, an import settled under
+          // that head earlier outranks it (./alias.ts reads the head settled last; an answer settles no
+          // frame), so the next import took the member's own value for an edit and raised the figure again.
+          fields: [...bases.fieldBases].flatMap(([field, value]) =>
+            [S, ...members.filter((hd) => own.fieldBases.get(hd)?.has(field) === true)].map((head) => ({ head, field, value })),
+          ),
           items: { set: [], end: [S] },
           kept: { add: new Map([...add].filter(([c]) => !gone.includes(c))), gone: gone.filter((c) => st.kept.has(c)) },
         });
