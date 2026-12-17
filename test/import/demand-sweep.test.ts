@@ -242,6 +242,13 @@ describe('E1: close-first', () => {
     expect(await states([a, b])).toEqual({ [a]: 'resolved', [b]: 'pending' });
   });
 
+  it('with no injected clock it reads the real one: a row sent 7 h ago (real time) is closed', async () => {
+    const [a] = ids(1) as [string];
+    await db.admin.query("INSERT INTO mfc_demand (mfc_id, state, dispatches, dispatched_at) VALUES ($1, 'dispatched', 1, now() - interval '7 hours')", [a]);
+    known.set(a, headOf(a));
+    expect(await sweep({ now: undefined, day: undefined })).toMatchObject({ close: 'done', closed: 1 });
+  });
+
   it('mfc_known is written only for an id in mfc_demand, with a real head; a repeat writes nothing', async () => {
     const [a, b] = ids(2) as [string, string];
     await seedDemand([a]);
@@ -613,8 +620,10 @@ describe('E6: never twice, never a deadlock', () => {
     await markFull(m, Q);
     const got: boolean[] = [];
     slowIds = new Set([a, list[0]!]);
+    // The fake spine awaits `release` right after onSlow: the call answers only once the check is done,
+    // so the sweep cannot move on while it runs (a fixed delay raced under full-suite load).
     onSlow = () => {
-      void (async () => {
+      release = (async () => {
         const tx = await db.admin.connect();
         try {
           await tx.query('BEGIN');
@@ -632,9 +641,7 @@ describe('E6: never twice, never a deadlock', () => {
         }
       })();
     };
-    release = new Promise((r) => setTimeout(r, 400));
     await sweep();
-    release = new Promise((r) => setTimeout(r, 400));
     await db.admin.query('DELETE FROM mfc_demand');
     await sweep();
     expect(got.length).toBeGreaterThanOrEqual(2);
