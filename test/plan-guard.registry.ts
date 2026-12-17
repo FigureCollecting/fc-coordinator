@@ -87,6 +87,15 @@ export const REGISTRY: GuardEntry[] = [
   write('demand.record', /^INSERT INTO mfc_demand \(mfc_id, priority\) SELECT t\.id, t\.p FROM unnest\(\$1::text\[\], \$2::smallint\[\]\) AS t\(id, p\) ORDER BY t\.id ON CONFLICT/),
   write('demand.quota', /^INSERT INTO import_demand_quota \(user_id, day, released\) VALUES/),
 
+  // ── known ids (src/import/known.ts, IMPORT-FILL U3-4) ───────────────────────────────────────
+  // One statement per GetProducts with a placeholder card, per import, per top-up member, per answer
+  // lookup: each pair probes the member's row base by primary key and mfc_known by its key.
+  write('known.record', /^INSERT INTO mfc_known AS k \(mfc_id, head_id, learned_on, checked_on\) SELECT x\.id, x\.head::uuid, d\.day, d\.day FROM unnest\(/),
+  // Push's late-edit check: the pushed heads through mfc_known_head_idx, then the member's row base by primary key.
+  read('known.placeholdersOf', /^SELECT k\.head_id::text AS real, b\.head_id::text AS ph, b\.mfc_id FROM mfc_known k JOIN import_row_base b ON b\.user_id = \$1 AND b\.mfc_id = k\.mfc_id WHERE k\.head_id = ANY\(\$2::uuid\[\]\)/),
+  // An answer's placeholder ids by primary key.
+  read('known.heads', /^SELECT mfc_id, head_id::text AS head_id FROM mfc_known WHERE mfc_id = ANY\(\$1::text\[\]\)$/),
+
   // ── the daily demand top-up (src/import/demand-topup.ts): an hourly sweep of every due member ──
   { id: 'topup.lock', match: /^SELECT pg_(try_advisory_lock|advisory_unlock)\(\$1\)( AS got)?$/, kind: 'control' },
   // DUE walks app_user in id order from the last batch's member (keyset, 20 a batch), probing each
