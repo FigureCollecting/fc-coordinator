@@ -460,6 +460,58 @@ describe('E5: the spine down', () => {
     expect(await sweep({ spineRead: null })).toMatchObject({ close: 'done', close_looked_up: 0 });
   });
 
+  it('a database fault in the write: nothing changes, one warn line with the SQLSTATE, the top-up still runs, no extra', async () => {
+    const [a] = ids(1) as [string];
+    await seedDemand([a]);
+    known.set(a, headOf(a));
+    const m = await seedMember(ids(4));
+    await markFull(m, Q);
+    const dueList = ids(2);
+    await seedMember(dueList);
+    await db.admin.query(`CREATE FUNCTION u35_refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused' USING ERRCODE = 'P0001'; END $$`);
+    await db.admin.query('CREATE TRIGGER u35_refuse BEFORE UPDATE ON mfc_demand FOR EACH ROW EXECUTE FUNCTION u35_refuse()');
+    try {
+      const c = await sweep();
+      expect(c).toMatchObject({ close: 'failed', closed: 0, members: 1, added: 2, extra_members: 0, extra_added: 0 });
+      expect(await states([a])).toEqual({ [a]: 'pending' });
+      expect(await knownRows()).toEqual({});
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toMatchObject({ level: 'warn', obj: { close: 'failed', sqlstate: 'P0001' } });
+    } finally {
+      await db.admin.query('DROP TRIGGER u35_refuse ON mfc_demand');
+      await db.admin.query('DROP FUNCTION u35_refuse()');
+    }
+  });
+
+  it('a database fault in the reads: failed, nothing looked up', async () => {
+    await seedDemand(ids(2));
+    const broken = new Proxy(db.app, {
+      get(target, prop) {
+        if (prop !== 'connect') return Reflect.get(target, prop) as unknown;
+        return async () => {
+          const c = await target.connect();
+          return new Proxy(c, {
+            get(cc, p) {
+              if (p !== 'query') {
+                const v = Reflect.get(cc, p) as unknown;
+                return typeof v === 'function' ? (v as (...x: unknown[]) => unknown).bind(cc) : v;
+              }
+              return (text: string, values?: unknown[]) => (text.includes("interval '6 hours'") ? Promise.reject(Object.assign(new Error('x'), { code: '57014' })) : cc.query(text, values));
+            },
+          });
+        };
+      },
+    });
+    expect(await sweep({ db: broken })).toMatchObject({ close: 'failed', close_looked_up: 0 });
+    expect(spineCalls).toBe(0);
+  });
+
+  it('stopping before the extra release: shutdown, nothing extra', async () => {
+    const m = await seedMember(ids(4));
+    await markFull(m, Q);
+    expect(await sweep({ stopping: () => true })).toMatchObject({ stopped: 'shutdown', extra_members: 0, extra_added: 0 });
+  });
+
   it('a spine answer it cannot read is a failure too: nothing changes', async () => {
     const [a] = ids(1) as [string];
     await seedDemand([a], { state: 'dispatched', sentAgo: 8 * DAY_MS });
