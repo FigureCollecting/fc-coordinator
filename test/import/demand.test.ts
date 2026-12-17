@@ -278,6 +278,7 @@ describe('two or four members importing at once over shared misses (the sorted i
           members.map((m, i) => m.importMfcExport({ csvText: mfcCsv(shuffle([...shared, ...own[i]!], round * 31 + i + 1).map((id) => row(id))), exportDate: EXPORT_DATE })),
         );
         for (const r of results) if (!r.ok) failures.push(`${r.code}: ${r.message}`);
+        expect(failures).toEqual([]); // first: a refused import would otherwise read as missing ids
         const all = [...shared, ...own.flat()];
         expect(await demandHas(all)).toHaveLength(all.length);
         const { rows: q } = await db.admin.query<{ s: string }>(
@@ -286,7 +287,6 @@ describe('two or four members importing at once over shared misses (the sorted i
         );
         expect(Number(q[0]!.s)).toBe(all.length);
       }
-      expect(failures).toEqual([]);
     }, 120_000);
   }
 });
