@@ -90,7 +90,7 @@ export const REGISTRY: GuardEntry[] = [
   // ── known ids (src/import/known.ts, IMPORT-FILL U3-4) ───────────────────────────────────────
   // One statement per GetProducts with a placeholder card, per import, per top-up member, per answer
   // lookup: each pair probes the member's row base by primary key and mfc_known by its key.
-  write('known.record', /^INSERT INTO mfc_known AS k \(mfc_id, head_id, learned_on, checked_on\) SELECT x\.id, x\.head::uuid, d\.day, d\.day FROM unnest\(/),
+  write('known.record', /^INSERT INTO mfc_known AS k \(mfc_id, head_id\) SELECT x\.id, x\.head::uuid FROM unnest\(/),
   // Push's late-edit check: the pushed heads through mfc_known_head_idx, then the member's row base by primary key.
   read('known.placeholdersOf', /^SELECT k\.head_id::text AS real, b\.head_id::text AS ph, b\.mfc_id FROM mfc_known k JOIN import_row_base b ON b\.user_id = \$1 AND b\.mfc_id = k\.mfc_id WHERE k\.head_id = ANY\(\$2::uuid\[\]\)/),
   // An answer's placeholder ids by primary key.

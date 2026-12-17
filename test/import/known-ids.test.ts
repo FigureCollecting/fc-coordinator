@@ -120,11 +120,11 @@ const headRef = (head: string) => ({ ref: { case: 'headId' as const, value: head
 const mfcRef = (id: string) => ({ ref: { case: 'sourceItem' as const, value: { site: 'mfc', nativeId: id } } });
 const refName = (r: { ref: { case?: string; value?: unknown } }) =>
   r.ref.case === 'headId' ? `head:${r.ref.value as string}` : `mfc:${(r.ref.value as { nativeId: string }).nativeId}`;
-/** mfc_known rows for these ids, as "id head learned_on=checked_on?". */
+/** mfc_known rows for these ids, as "id head". */
 const knownRows = async (...ids: string[]) =>
   (
     await db.admin.query<{ r: string }>(
-      `SELECT mfc_id || ' ' || head_id || ' ' || (learned_on = checked_on) AS r FROM mfc_known WHERE mfc_id = ANY($1::text[]) ORDER BY mfc_id`,
+      `SELECT mfc_id || ' ' || head_id AS r FROM mfc_known WHERE mfc_id = ANY($1::text[]) ORDER BY mfc_id`,
       [ids],
     )
   ).rows.map((x) => x.r);
@@ -137,17 +137,12 @@ async function holder(misses: string[], hits: string[] = []): Promise<SyncCaller
 }
 
 describe('D6: what mfc_known holds', () => {
-  it('an id, a real head and two dates: no user, no instant, no sequence', async () => {
+  it('an id and a real head, nothing else: no user, no date, no timestamp, no sequence', async () => {
     const cols = await db.admin.query<{ c: string }>(
       `SELECT column_name || ' ' || data_type || ' ' || is_nullable || ' ' || coalesce(column_default, '-') AS c
          FROM information_schema.columns WHERE table_name = 'mfc_known' ORDER BY ordinal_position`,
     );
-    expect(cols.rows.map((r) => r.c)).toEqual([
-      'mfc_id text NO -',
-      'head_id uuid NO -',
-      "learned_on date NO ((now() AT TIME ZONE 'UTC'::text))::date",
-      "checked_on date NO ((now() AT TIME ZONE 'UTC'::text))::date",
-    ]);
+    expect(cols.rows.map((r) => r.c)).toEqual(['mfc_id text NO -', 'head_id uuid NO -']);
     const seqs = await db.admin.query<{ n: string }>(
       `SELECT count(*) AS n FROM pg_depend d JOIN pg_class s ON s.oid = d.objid AND s.relkind = 'S' WHERE d.refobjid = 'mfc_known'::regclass`,
     );
@@ -162,7 +157,7 @@ describe('D6: what mfc_known holds', () => {
   it('the app role reads and writes it; an id off the dispatch shape and a placeholder head are refused', async () => {
     const R = headFor('9');
     await db.app.query('INSERT INTO mfc_known (mfc_id, head_id) VALUES ($1, $2)', ['8300000001', R]);
-    expect(await knownRows('8300000001')).toEqual([`8300000001 ${R} true`]);
+    expect(await knownRows('8300000001')).toEqual([`8300000001 ${R}`]);
     await expect(db.app.query('INSERT INTO mfc_known (mfc_id, head_id) VALUES ($1, $2)', ['0123', R])).rejects.toMatchObject({ code: '23514' });
     await expect(db.app.query('INSERT INTO mfc_known (mfc_id, head_id) VALUES ($1, $2)', ['8300000002', ph('mfc', '5')])).rejects.toMatchObject({ code: '23514' });
     await db.app.query('DELETE FROM mfc_known WHERE mfc_id = $1', ['8300000001']);
@@ -190,7 +185,7 @@ describe('D2 INV-K: GetProducts records N -> R before it answers with card R for
     }
     const res = ok(await call);
     expect(res.products.map((p) => [p.headId, p.requestedAs.map(refName)])).toEqual([[headFor(a), [`head:${ph('mfc', a)}`]]]);
-    expect(await knownRows(a)).toEqual([`${a} ${headFor(a)} true`]);
+    expect(await knownRows(a)).toEqual([`${a} ${headFor(a)}`]);
   });
 
   it('the write fails: ph(N) is answered unresolved and the rest of the call is answered as the spine said', async () => {
@@ -210,7 +205,7 @@ describe('D2 INV-K: GetProducts records N -> R before it answers with card R for
     expect(await knownRows(a)).toEqual([]);
     // The next ask records it and shows the card.
     expect(ok(await u.getProducts({ refs: [phRef(a)] })).products.map((p) => p.headId)).toEqual([headFor(a)]);
-    expect(await knownRows(a)).toEqual([`${a} ${headFor(a)} true`]);
+    expect(await knownRows(a)).toEqual([`${a} ${headFor(a)}`]);
   });
 
   it('a forged ph(M) or (mfc, M) the caller does not hold records nothing; the holder\'s own ask does', async () => {
@@ -221,10 +216,10 @@ describe('D2 INV-K: GetProducts records N -> R before it answers with card R for
     expect(ok(await stranger.getProducts({ refs: [phRef(m), mfcRef(m)] })).products.map((p) => p.headId)).toEqual([headFor(m)]);
     expect(await knownRows(m)).toEqual([]);
     ok(await owner.getProducts({ refs: [mfcRef(m)] }));
-    expect(await knownRows(m)).toEqual([`${m} ${headFor(m)} true`]);
+    expect(await knownRows(m)).toEqual([`${m} ${headFor(m)}`]);
   });
 
-  it('no placeholder ref, or one with no card: no query; a repeat the same day writes no row version', async () => {
+  it('no placeholder ref, or one with no card: no query; a repeat writes no row version', async () => {
     const a = fresh();
     const miss = fresh();
     const hit = fresh();
@@ -246,16 +241,20 @@ describe('D2 INV-K: GetProducts records N -> R before it answers with card R for
     expect(await xmin()).toBe(first);
   });
 
-  it('the spine moves N to another head: the next ask moves head_id, learned_on stays', async () => {
+  it('the spine moves N to another head: the next ask moves head_id (a new row version); the same head again writes none', async () => {
     const a = fresh();
     const u = await holder([a]);
     known.set(a, headFor(a));
     ok(await u.getProducts({ refs: [phRef(a)] }));
-    await db.admin.query("UPDATE mfc_known SET learned_on = learned_on - 3, checked_on = checked_on - 3 WHERE mfc_id = $1", [a]);
+    const xmin = async () => (await db.admin.query<{ x: string }>('SELECT xmin::text AS x FROM mfc_known WHERE mfc_id = $1', [a])).rows[0]!.x;
+    const first = await xmin();
     known.set(a, headFor(`${a}-merged`));
     ok(await u.getProducts({ refs: [phRef(a)] }));
-    const r = await db.admin.query<{ r: string }>("SELECT head_id || ' ' || (checked_on - learned_on) AS r FROM mfc_known WHERE mfc_id = $1", [a]);
-    expect(r.rows[0]!.r).toBe(`${headFor(`${a}-merged`)} 3`);
+    expect(await knownRows(a)).toEqual([`${a} ${headFor(`${a}-merged`)}`]);
+    const moved = await xmin();
+    expect(moved).not.toBe(first);
+    ok(await u.getProducts({ refs: [phRef(a)] }));
+    expect(await xmin()).toBe(moved);
   });
 });
 
@@ -291,7 +290,7 @@ describe('D3: the import records what it resolves, for the member\'s own placeho
     await sleep(1_100);
     // d is dropped from the export: its placeholder base is still looked up, and recorded.
     ok(await u.importMfcExport({ csvText: mfcCsv([row(a), row(hit)]), exportDate: '2026-12-02' }));
-    expect(await knownRows(a, d, hit)).toEqual([`${a} ${headFor(a)} true`, `${d} ${headFor(d)} true`]);
+    expect(await knownRows(a, d, hit)).toEqual([`${a} ${headFor(a)}`, `${d} ${headFor(d)}`]);
   });
 
   it('a member importing an id the spine already knows holds no placeholder for it: nothing recorded', async () => {
@@ -345,7 +344,7 @@ describe('the import\'s pre-write: a race, and failures before and after it', ()
       lock.release();
     }
     ok(await importing);
-    expect(await knownRows(n)).toEqual([`${n} ${headFor(n)} true`]);
+    expect(await knownRows(n)).toEqual([`${n} ${headFor(n)}`]);
   }, 60_000);
 
   it('a pre-write that never lands (a trigger drops the row): UNAVAILABLE after KNOWN_PASSES passes, nothing of the member written', async () => {
@@ -405,7 +404,179 @@ describe('the import\'s pre-write: a race, and failures before and after it', ()
       lock.release();
     }
     expect(res.ok ? 'ok' : res.code).toBe('unavailable');
-    expect(await knownRows(a)).toEqual([`${a} ${headFor(a)} true`]);
+    expect(await knownRows(a)).toEqual([`${a} ${headFor(a)}`]);
+    expect(await memberRows(u.userId)).toBe(before);
+  }, 60_000);
+});
+
+/** The member's feed events after `seq` that name `head` anywhere (key or payload). */
+const naming = async (userId: string, seq: string, head: string) =>
+  Number(
+    (await db.admin.query<{ n: string }>('SELECT count(*) AS n FROM feed_event WHERE user_id = $1 AND seq > $2 AND (facet_key LIKE $3 OR payload LIKE $3)', [userId, seq, `%${head}%`]))
+      .rows[0]!.n,
+  );
+const feedTop = async (userId: string) => (await db.admin.query<{ s: string }>('SELECT coalesce(max(seq), 0)::text AS s FROM feed_event WHERE user_id = $1', [userId])).rows[0]!.s;
+const quietLog = { info: () => {}, warn: () => {}, error: () => {} };
+
+describe('the top-up\'s pre-write: a race, a failure, and a failure after it', () => {
+  /** A member whose placeholders are top-up candidates again (their queue rows and today's quota cleared). */
+  async function candidates(ids: string[]): Promise<SyncCaller> {
+    const u = await holder(ids);
+    await db.admin.query('DELETE FROM mfc_demand WHERE mfc_id = ANY($1::text[])', [ids]);
+    await db.admin.query('DELETE FROM import_demand_quota WHERE user_id = $1', [u.userId]);
+    return u;
+  }
+  const demandOf = async (ids: string[]) => (await db.admin.query<{ mfc_id: string }>('SELECT mfc_id FROM mfc_demand WHERE mfc_id = ANY($1::text[]) ORDER BY mfc_id', [ids])).rows.map((r) => r.mfc_id);
+  const quotaRows = async (userId: string) => (await db.admin.query<{ n: string }>('SELECT count(*) AS n FROM import_demand_quota WHERE user_id = $1', [userId])).rows[0]!.n;
+
+  it('TOP-UP RACE: ph(n) committed between the pre-write and the lock: the top-up writes nothing naming R; the device gets R only from GetProducts, which records n first', async () => {
+    const [k, miss] = [fresh(), fresh()];
+    const u = await candidates([k, miss]);
+    const n = fresh();
+    known.set(k, headFor(k));
+    known.set(n, headFor(n));
+    const top = await feedTop(u.userId);
+    const lock = await holdUserLock(u.userId);
+    let sweeping: Promise<unknown>;
+    try {
+      sweeping = sweepDemand({ db: db.app, spineRead: new SpineReadClient(spine.baseUrl), log: quietLog, day: () => '2041-05-01', lockTimeoutMs: 20_000 });
+      await lockWaited();
+      await lock.query("INSERT INTO import_row_base (user_id, mfc_id, head_id, kind, count, fields, import_number) VALUES ($1, $2, $3, 'owned', 1, '{}', 1)", [u.userId, n, ph('mfc', n)]);
+      await lock.query('COMMIT');
+    } finally {
+      lock.release();
+    }
+    await sweeping;
+    // The top-up's transaction writes demand rows for unknown ids and the quota: never a head, never the feed.
+    expect(await demandOf([k, miss, n])).toEqual([miss]);
+    expect(await feedTop(u.userId)).toBe(top);
+    expect(await knownRows(k, n)).toEqual([`${k} ${headFor(k)}`]);
+    expect(ok(await u.getProducts({ refs: [phRef(n)] })).products.map((p) => p.headId)).toEqual([headFor(n)]);
+    expect(await knownRows(n)).toEqual([`${n} ${headFor(n)}`]);
+  }, 60_000);
+
+  it('TOP-UP FAILURE: the pre-write fails: the member is still topped up, nothing is recorded, and the failure is counted', async () => {
+    const [k, miss] = [fresh(), fresh()];
+    const u = await candidates([k, miss]);
+    known.set(k, headFor(k));
+    const lines: object[] = [];
+    await db.admin.query('REVOKE INSERT, UPDATE ON mfc_known FROM coordinator');
+    let counts;
+    try {
+      counts = await sweepDemand({ db: db.app, spineRead: new SpineReadClient(spine.baseUrl), log: { ...quietLog, warn: (o: object) => lines.push(o) }, day: () => '2041-05-02' });
+    } finally {
+      await db.admin.query('GRANT INSERT, UPDATE ON mfc_known TO coordinator');
+    }
+    expect(await demandOf([k, miss])).toEqual([miss]);
+    expect(await quotaRows(u.userId)).toBe('1');
+    expect(await knownRows(k)).toEqual([]);
+    expect(counts).toMatchObject({ skipped: 0 });
+    expect(counts!.known_failed).toBeGreaterThanOrEqual(1);
+    expect(JSON.stringify(lines)).not.toContain(k);
+  }, 60_000);
+
+  it('TOP-UP, pre-write lands then its transaction fails (lock wait times out): the known row stays, nothing of the member is written', async () => {
+    const [k, miss] = [fresh(), fresh()];
+    const u = await candidates([k, miss]);
+    known.set(k, headFor(k));
+    const before = await memberRows(u.userId);
+    const lock = await holdUserLock(u.userId);
+    let counts;
+    try {
+      counts = await sweepDemand({ db: db.app, spineRead: new SpineReadClient(spine.baseUrl), log: quietLog, day: () => '2041-05-03', lockTimeoutMs: 300 });
+    } finally {
+      await lock.query('ROLLBACK');
+      lock.release();
+    }
+    expect(counts.skipped).toBeGreaterThanOrEqual(1);
+    expect(await knownRows(k)).toEqual([`${k} ${headFor(k)}`]);
+    expect(await demandOf([k, miss])).toEqual([]);
+    expect(await quotaRows(u.userId)).toBe('0');
+    expect(await memberRows(u.userId)).toBe(before);
+  }, 60_000);
+});
+
+describe('the answer\'s lookup pre-write: a race, a failure, and a failure after it', () => {
+  /** A member with a pending figure item on ph(a), and the spine then learning a; nobody asked GetProducts. */
+  async function itemOnPlaceholder() {
+    const u = await SyncCaller.enrol(h);
+    const a = fresh();
+    const hit = fresh();
+    known.set(hit, headFor(hit));
+    ok(await u.importMfcExport({ csvText: mfcCsv([row(a, { score: '7/10' }), row(hit)]), exportDate: '2026-12-01' }));
+    const { cursor } = await drain(u);
+    ok(await u.push({ clientId: randomUUID(), events: [edit(u, `uf/${ph('mfc', a)}/score`, { score: 9 }, cursor)] }));
+    await sleep(1_100);
+    const second = ok(await u.importMfcExport({ csvText: mfcCsv([row(a, { score: '8/10' }), row(hit)]), exportDate: '2026-12-02' }));
+    const item = second.review.flatMap((g) => g.items).find((i) => i.headId === ph('mfc', a))!;
+    known.set(a, headFor(a));
+    const { cursor: c2 } = await drain(u);
+    return { u, a, item, c2, answer: () => edit(u, `res/mfc/${item.headId}`, { item: 'figure', rev: item.rev, choice: 'take' }, c2) };
+  }
+
+  it('ANSWER RACE: ph(a)\'s base committed between the lookup\'s pre-write (which skipped a) and the lock: the answer decides with R unrecorded but writes nothing naming R', async () => {
+    const { u, a, answer } = await itemOnPlaceholder();
+    const base = (await db.admin.query('DELETE FROM import_row_base WHERE user_id = $1 AND mfc_id = $2 RETURNING kind, count, fields, import_number', [u.userId, a])).rows[0] as {
+      kind: string;
+      count: number;
+      fields: object;
+      import_number: number;
+    };
+    const top = await feedTop(u.userId);
+    const lock = await holdUserLock(u.userId);
+    let pushing: ReturnType<SyncCaller['push']>;
+    try {
+      pushing = u.push({ clientId: randomUUID(), events: [answer()] });
+      await lockWaited();
+      await lock.query('INSERT INTO import_row_base (user_id, mfc_id, head_id, kind, count, fields, import_number) VALUES ($1, $2, $3, $4, $5, $6, $7)', [
+        u.userId,
+        a,
+        ph('mfc', a),
+        base.kind,
+        base.count,
+        base.fields,
+        base.import_number,
+      ]);
+      await lock.query('COMMIT');
+    } finally {
+      lock.release();
+    }
+    expect(outcomes(await pushing)).toEqual(['APPLIED']);
+    expect(await knownRows(a)).toEqual([]);
+    expect(await naming(u.userId, top, headFor(a))).toBe(0);
+    // R reaches a device only through GetProducts, which records a first.
+    expect(ok(await u.getProducts({ refs: [phRef(a)] })).products.map((p) => p.headId)).toEqual([headFor(a)]);
+    expect(await knownRows(a)).toEqual([`${a} ${headFor(a)}`]);
+  }, 60_000);
+
+  it('ANSWER FAILURE: the lookup\'s pre-write fails: the answer is still decided with the spine\'s R, writes nothing naming R, and records nothing', async () => {
+    const { u, a, answer } = await itemOnPlaceholder();
+    const top = await feedTop(u.userId);
+    await db.admin.query('REVOKE INSERT, UPDATE ON mfc_known FROM coordinator');
+    let res;
+    try {
+      res = await u.push({ clientId: randomUUID(), events: [answer()] });
+    } finally {
+      await db.admin.query('GRANT INSERT, UPDATE ON mfc_known TO coordinator');
+    }
+    expect(outcomes(res)).toEqual(['APPLIED']);
+    expect(await knownRows(a)).toEqual([]);
+    expect(await naming(u.userId, top, headFor(a))).toBe(0);
+  }, 60_000);
+
+  it('ANSWER, pre-write lands then the Push\'s transaction fails (lock wait times out): the known row stays, nothing of the member is written', async () => {
+    const { u, a, answer } = await itemOnPlaceholder();
+    const before = await memberRows(u.userId);
+    const lock = await holdUserLock(u.userId);
+    let res;
+    try {
+      res = await u.push({ clientId: randomUUID(), events: [answer()] });
+    } finally {
+      await lock.query('ROLLBACK');
+      lock.release();
+    }
+    expect(outcomes(res)).toBe('ERR unavailable');
+    expect(await knownRows(a)).toEqual([`${a} ${headFor(a)}`]);
     expect(await memberRows(u.userId)).toBe(before);
   }, 60_000);
 });
@@ -470,7 +641,7 @@ describe('D7: the daily top-up never looks up an id mfc_known holds, and records
     for (const id of [k1, k2, learned]) known.set(id, headFor(id));
     // The device asked for k1 and k2: they are known.
     ok(await u.getProducts({ refs: [phRef(k1), phRef(k2)] }));
-    expect(await knownRows(k1, k2)).toEqual([`${k1} ${headFor(k1)} true`, `${k2} ${headFor(k2)} true`]);
+    expect(await knownRows(k1, k2)).toEqual([`${k1} ${headFor(k1)}`, `${k2} ${headFor(k2)}`]);
     const log = { info: () => {}, warn: () => {}, error: () => {} };
     const spineRead = new SpineReadClient(spine.baseUrl);
     const sweep = async (day: string) => {
@@ -479,7 +650,7 @@ describe('D7: the daily top-up never looks up an id mfc_known holds, and records
       return refsAsked.slice(from).filter((id) => mine.includes(id)).sort();
     };
     expect(await sweep('2041-03-01')).toEqual([...mine].filter((id) => id !== k1 && id !== k2).sort());
-    expect(await knownRows(learned)).toEqual([`${learned} ${headFor(learned)} true`]);
+    expect(await knownRows(learned)).toEqual([`${learned} ${headFor(learned)}`]);
     // The three unknown ones were queued; the next day nothing of the member's is asked again.
     await db.admin.query('DELETE FROM mfc_demand WHERE mfc_id = ANY($1::text[])', [mine]);
     expect(await sweep('2041-03-02')).toEqual(mine.slice(3).sort());

@@ -118,6 +118,8 @@ export interface TopupCounts {
   looked_up: number;
   added: number;
   skipped: number;
+  /** Members whose known ids could not be recorded (./known.ts); they were topped up all the same. */
+  known_failed: number;
   stopped: 'none' | 'busy' | 'shutdown';
 }
 
@@ -145,6 +147,7 @@ const LEFT = `SELECT released FROM import_demand_quota WHERE user_id = $2 AND da
 function report(log: TopupLog, counts: TopupCounts): TopupCounts {
   const line = { event: 'demand.topup', ...counts };
   if (counts.skipped > 0) log.warn(line, 'demand top-up sweep skipped members');
+  else if (counts.known_failed > 0) log.warn(line, 'demand top-up sweep could not record known ids');
   else log.info(line, 'demand top-up sweep');
   return counts;
 }
@@ -172,8 +175,13 @@ async function topUpMember(deps: TopupDeps, client: SqlClient, userId: string, d
       for (const [id, head] of heads) learned.set(id, head);
     }
     // What the spine knows is kept (./known.ts), so it is never a candidate again: on the sweep's own
-    // connection, before the member's transaction, whose xid would join the rows to the member.
-    await recordKnown(client, userId, learned, day);
+    // connection, before the member's transaction, whose xid would join the rows to the member. Best
+    // effort: the top-up hands no head to any device, so INV-K does not rest on it; a failed write
+    // only means those ids are looked up again, and the member's demand is still queued.
+    await recordKnown(client, userId, learned).catch((err: unknown) => {
+      if (counts.known_failed === 0) deps.log.warn({ event: 'demand.topup.known_failed', ...errorCause(err) }, 'demand top-up could not record known ids');
+      counts.known_failed += 1;
+    });
     counts.added += await transaction(deps.db, async (tx) => {
       await boundLockWaits(tx, deps.lockTimeoutMs ?? LOCK_TIMEOUT_MS);
       await lockUser(tx, userId);
@@ -191,7 +199,7 @@ async function topUpMember(deps: TopupDeps, client: SqlClient, userId: string, d
 
 /** One sweep: see the head of this file. */
 export async function sweepDemand(deps: TopupDeps): Promise<TopupCounts> {
-  const counts: TopupCounts = { members: 0, looked_up: 0, added: 0, skipped: 0, stopped: 'none' };
+  const counts: TopupCounts = { members: 0, looked_up: 0, added: 0, skipped: 0, known_failed: 0, stopped: 'none' };
   const day = deps.day?.() ?? null;
   const stopping = deps.stopping ?? (() => false);
   const client = await deps.db.connect();

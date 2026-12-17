@@ -8,8 +8,9 @@
 // real head: never a placeholder.
 //
 // HOW: ONE statement, on the caller's client, never inside a transaction that writes a member's rows
-// (its xmin would join the ids to that member: 0013's header). A repeat the same UTC day with the same
-// head writes no row version. Rows in mfc_id order, so two writers lock shared ids in one order.
+// (its xmin would join the ids to that member: 0013's header). A row is rewritten only when the head
+// changes, so a repeat writes no row version. Rows in mfc_id order, so two writers lock shared ids in
+// one order.
 import type { SqlClient } from '../sync/store.js';
 import { DEMAND_ID_SHAPE } from './demand.js';
 import { PH_HIGH, PH_LOW, isPlaceholderOf, ph, unph } from './placeholder.js';
@@ -18,30 +19,27 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 /** Whether `s` is a lowercase dashed uuid, the shape every member id and head id takes. */
 export const isUuid = (s: string): boolean => UUID.test(s);
 
-const RECORD = `INSERT INTO mfc_known AS k (mfc_id, head_id, learned_on, checked_on)
-  SELECT x.id, x.head::uuid, d.day, d.day
+const RECORD = `INSERT INTO mfc_known AS k (mfc_id, head_id)
+  SELECT x.id, x.head::uuid
     FROM unnest($2::text[], $3::text[], $4::text[]) AS x(id, head, ph)
-   CROSS JOIN (SELECT coalesce($5::date, (now() AT TIME ZONE 'UTC')::date) AS day) d
    WHERE EXISTS (SELECT 1 FROM import_row_base b WHERE b.user_id = $1::uuid AND b.mfc_id = x.id AND b.head_id = x.ph::uuid)
    ORDER BY x.id
-  ON CONFLICT (mfc_id) DO UPDATE SET head_id = EXCLUDED.head_id, checked_on = EXCLUDED.checked_on
-   WHERE k.head_id IS DISTINCT FROM EXCLUDED.head_id OR k.checked_on < EXCLUDED.checked_on
+  ON CONFLICT (mfc_id) DO UPDATE SET head_id = EXCLUDED.head_id WHERE k.head_id IS DISTINCT FROM EXCLUDED.head_id
   RETURNING 1`;
 
 /**
  * Record N -> R for each pair (MFC id N, real head R) whose ph(N) the member holds as a row base: see
- * the head of this file. Pairs off shape are dropped; an id named twice keeps its first head. `day`
- * (YYYY-MM-DD) stands in for the database's UTC day (the top-up's injected clock). No pair left, or a
- * member id that is no uuid: no query. Returns the rows written.
+ * the head of this file. Pairs off shape are dropped; an id named twice keeps its first head. No pair
+ * left, or a member id that is no uuid: no query. Returns the rows written.
  */
-export async function recordKnown(db: SqlClient, userId: string, pairs: Iterable<readonly [string, string]>, day: string | null = null): Promise<number> {
+export async function recordKnown(db: SqlClient, userId: string, pairs: Iterable<readonly [string, string]>): Promise<number> {
   const heads = new Map<string, string>();
   for (const [id, head] of pairs) {
     if (!heads.has(id) && DEMAND_ID_SHAPE.test(id) && isUuid(head) && unph(head) === null) heads.set(id, head);
   }
   if (heads.size === 0 || !isUuid(userId)) return 0;
   const ids = [...heads.keys()].sort();
-  const { rows } = await db.query(RECORD, [userId, ids, ids.map((id) => heads.get(id)!), ids.map((id) => ph('mfc', id)), day]);
+  const { rows } = await db.query(RECORD, [userId, ids, ids.map((id) => heads.get(id)!), ids.map((id) => ph('mfc', id))]);
   return rows.length;
 }
 
