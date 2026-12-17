@@ -8,6 +8,7 @@ import { randomUUID } from 'node:crypto';
 import { create } from '@bufbuild/protobuf';
 import { Code, ConnectError } from '@connectrpc/connect';
 import { GetProductsResponseSchema } from '@figurecollecting/ingest-contract/read';
+import type pg from 'pg';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import {
   CLOSE_DUE_CAP,
@@ -19,12 +20,13 @@ import {
   dispatchPerHour,
 } from '../../src/import/demand-close.js';
 import { DISPATCH_LOCK_KEY, PICK, dispatchDemand, type DispatchConfig } from '../../src/import/demand-dispatch.js';
-import { MAX_DEMAND_DAILY_QUOTA } from '../../src/import/demand.js';
-import { TOPUP_LOCK_KEY, sweepDemand, type TopupCounts, type TopupDeps } from '../../src/import/demand-topup.js';
+import { MAX_DEMAND_DAILY_QUOTA, recordDemand } from '../../src/import/demand.js';
+import { FULL, SWEEP_DAY, TOPUP_LOCK_KEY, sweepDemand, type TopupCounts, type TopupDeps } from '../../src/import/demand-topup.js';
 import { recordKnownDemand } from '../../src/import/known.js';
 import { ph } from '../../src/import/placeholder.js';
+import { IMPORT_LOCK_TIMEOUT_MS } from '../../src/import/service.js';
 import { SpineReadClient } from '../../src/spine/spineReadClient.js';
-import { lockUser } from '../../src/sync/store.js';
+import { boundLockWaits, lockUser, transaction } from '../../src/sync/store.js';
 import { startFakeSpineRead, type FakeSpineRead } from '../helpers/fakeSpineRead.js';
 import { startSyncDatabase, type SyncDatabase } from '../helpers/syncDatabase.js';
 
@@ -407,6 +409,82 @@ describe('E3: work-conserving release', () => {
     await markFull(m, Q);
     expect(await sweep({ dispatchPerHour: 0 })).toMatchObject({ close_looked_up: 0, extra_members: 0, extra_added: 0 });
   });
+
+  it('a daily quota of 0 releases nothing: the extra step queues no id either (CHAL1 S3)', async () => {
+    const list = ids(300);
+    await seedMember(list);
+    expect(await sweep({ quota: 0 })).toMatchObject({ added: 0, extra_members: 0, extra_added: 0 });
+    expect(await queuedOf(list)).toEqual([]);
+  });
+});
+
+/** The member's quota rows, by day. */
+async function releasedOf(userId: string): Promise<{ day: string; released: number }[]> {
+  return (
+    await db.admin.query<{ day: string; released: number }>(
+      "SELECT to_char(day, 'YYYY-MM-DD') AS day, released FROM import_demand_quota WHERE user_id = $1 ORDER BY day",
+      [userId],
+    )
+  ).rows;
+}
+
+/**
+ * A pool whose database day turns from D to D+1 (UTC midnight) right after a statement `flipAfter`
+ * matches. The sweep's day read (SWEEP_DAY) and every day parameter left null read that day.
+ */
+function midnightPool(flipAfter: (text: string) => boolean): TopupDeps['db'] {
+  let dbDay = '2031-03-01';
+  const wrap = (c: pg.PoolClient): pg.PoolClient =>
+    new Proxy(c, {
+      get(t, p) {
+        if (p !== 'query') return Reflect.get(t, p, t);
+        return async (text: string, values?: unknown[]) => {
+          if (text === SWEEP_DAY) return { rows: [{ day: dbDay }], rowCount: 1 };
+          let v = values;
+          for (const m of text.matchAll(/coalesce\(\$(\d+)::date/g)) {
+            const n = Number(m[1]) - 1;
+            if (v?.[n] === null) v = v.map((x, i) => (i === n ? dbDay : x));
+          }
+          const res: unknown = await (t.query as (q: string, b?: unknown[]) => Promise<unknown>)(text, v);
+          if (flipAfter(text)) dbDay = '2031-03-02';
+          return res;
+        };
+      },
+    });
+  return { connect: async () => wrap(await db.app.connect()) } as unknown as TopupDeps['db'];
+}
+
+describe('the UTC day: read once a sweep, from the database (CHAL1 S2)', () => {
+  it('step 3 across midnight: the extra lands on the day the sweep read; the next day still gets its daily top-up', async () => {
+    const list = ids(5_000);
+    const m = await seedMember(list);
+    await markFull(m, 2_000);
+    expect(await sweep({ db: midnightPool((text) => text === FULL), quota: 2_000, day: undefined })).toMatchObject({ extra_added: 200 });
+    expect(await releasedOf(m)).toEqual([{ day: '2031-03-01', released: 2_200 }]);
+    await db.admin.query("UPDATE mfc_demand SET state = 'dispatched', dispatches = 1, dispatched_at = $1::timestamptz", [sim.toISOString()]);
+    advance(DAY_MS + 20 * 60_000);
+    expect(await sweep({ quota: 2_000 })).toMatchObject({ members: 1, added: 2_000 });
+    expect(await releasedOf(m)).toEqual([
+      { day: '2031-03-01', released: 2_200 },
+      { day: '2031-03-02', released: 2_000 },
+    ]);
+  });
+
+  it('step 2 across midnight (before this unit too): the member is written on the day DUE read, and topped up again the next day', async () => {
+    const list = ids(5_000);
+    const m = await seedMember(list);
+    expect(await sweep({ db: midnightPool((text) => text.includes('FROM app_user u')), quota: 2_000, day: undefined })).toMatchObject({
+      members: 1,
+      added: 2_000,
+    });
+    expect(await releasedOf(m)).toEqual([{ day: '2031-03-01', released: 2_000 }]);
+    advance(DAY_MS);
+    expect(await sweep({ quota: 2_000 })).toMatchObject({ members: 1, added: 2_000 });
+    expect(await releasedOf(m)).toEqual([
+      { day: '2031-03-01', released: 2_000 },
+      { day: '2031-03-02', released: 2_000 },
+    ]);
+  });
 });
 
 describe('E4: the lookups of a sweep are bounded, batched and counted in one line', () => {
@@ -588,7 +666,7 @@ describe('E6: never twice, never a deadlock', () => {
     expect(await states(list)).toEqual(Object.fromEntries(list.map((id) => [id, 'resolved'])));
   });
 
-  it('an import holding the member\'s lock and demand rows: the sweep waits, no deadlock, both commit', async () => {
+  it('an import holding the member\'s lock and demand rows: the sweep skips the held row (no wait, no deadlock), both commit, the next sweep closes it', async () => {
     const [x, y] = ids(2) as [string, string];
     await seedDemand([x, y]);
     known.set(x, headOf(x));
@@ -605,12 +683,57 @@ describe('E6: never twice, never a deadlock', () => {
       await new Promise((r) => setTimeout(r, 300));
       await imp.query('UPDATE mfc_demand SET priority = 0 WHERE mfc_id = $1', [y]);
       await imp.query('COMMIT');
-      expect(await swept).toMatchObject({ close: 'done', closed: 2, extra_added: 5, skipped: 0 });
+      expect(await swept).toMatchObject({ close: 'done', closed: 1, extra_added: 5, skipped: 0 });
     } finally {
       imp.release();
     }
+    expect(await states([x, y])).toEqual({ [x]: 'pending', [y]: 'resolved' });
+    expect(await sweep()).toMatchObject({ close: 'done', closed: 1 });
     expect(await states([x, y])).toEqual({ [x]: 'resolved', [y]: 'resolved' });
   });
+
+  it('an import holding a due row: the sweep waits on nothing; another member\'s import and a dispatch run go ahead; the next sweep moves the row (CHAL1 S1, probe A3)', async () => {
+    const [x, y] = ids(2) as [string, string];
+    await seedDemand([x, y], { state: 'dispatched', sentAgo: 8 * DAY_MS });
+    const ma = await seedMember([y]);
+    const mb = await seedMember([x]);
+    // Import A (member a) holds y: its recordDemand on an existing row, its transaction still open.
+    const a = await db.app.connect();
+    try {
+      await a.query('BEGIN');
+      await lockUser(a, ma);
+      await recordDemand(a, ma, [{ id: y, kind: 'owned' }], 2_000, simDay());
+      const t0 = Date.now();
+      // The production wait on the dispatch run's lock (15 s).
+      const swept = sweep({ dispatchPerHour: 0 });
+      await new Promise((r) => setTimeout(r, 500));
+      // Import B (member b) asks for x only, with the import's own lock timeout.
+      let bErr: unknown = null;
+      try {
+        await transaction(db.app, async (tx) => {
+          await boundLockWaits(tx, IMPORT_LOCK_TIMEOUT_MS);
+          await lockUser(tx, mb);
+          await recordDemand(tx, mb, [{ id: x, kind: 'owned' }], 2_000, simDay());
+        });
+      } catch (err) {
+        bErr = (err as { code?: unknown }).code ?? err;
+      }
+      const run = await dispatchDemand(db.app, CFG, async () => 202);
+      const c = await swept;
+      const took = Date.now() - t0;
+      expect(bErr).toBeNull();
+      expect(run.stopped).toBe('none');
+      expect(c).toMatchObject({ close: 'done', retried: 1, exhausted: 0 });
+      expect(took).toBeLessThan(IMPORT_LOCK_TIMEOUT_MS);
+      expect(await rowOf(y)).toEqual({ state: 'dispatched', dispatches: 1 });
+      await a.query('COMMIT');
+    } finally {
+      await a.query('ROLLBACK').catch(() => {});
+      a.release();
+    }
+    await sweep({ dispatchPerHour: 0 });
+    expect(await rowOf(y)).toEqual({ state: 'pending', dispatches: 1 });
+  }, 60_000);
 
   it('holds no member lock and no transaction while it asks the spine (close-first and the extra release)', async () => {
     const [a] = ids(1) as [string];

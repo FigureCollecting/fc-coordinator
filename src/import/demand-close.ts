@@ -17,8 +17,8 @@
 //     wait), so it never lands between a run's pick and its stamps:
 //       mfc_known: N -> R for every id the spine knows (../import/known.ts recordKnownDemand);
 //       known -> 'resolved' (pending or dispatched); due and unknown -> 'pending' below MAX_SENDS
-//       sends, 'exhausted' at it. One UPDATE, rows locked in id order (an import's recordDemand
-//       locks them in id order too), every condition re-checked on the locked row.
+//       sends, 'exhausted' at it. One UPDATE; a row another transaction holds is skipped (the next
+//       sweep takes it), every condition re-checked on the locked row.
 //     A retried row keeps its day and class, so the pick takes it at its old place: it waited already.
 //   - A retry is looked up IN THE SAME STEP before it goes back to the pick, so a row the spine knows
 //     never returns to it (E1). A row the spine learns between the lookup and a send is sent once more:
@@ -74,8 +74,10 @@ export const RECENT = `SELECT mfc_id FROM mfc_demand WHERE state = 'dispatched' 
   ORDER BY dispatched_at DESC, mfc_id DESC LIMIT $2`;
 /**
  * The one write: $1 the clock, $2 the ids the spine knows, $3 the due ids it does not. Rows found by
- * primary key (one ANY over both lists, so the plan is an index scan, never a scan of the table) and
- * locked in id order.
+ * primary key (one ANY over both lists, so the plan is an index scan, never a scan of the table).
+ * SKIP LOCKED: a row another transaction holds (an import's recordDemand) is left for the next sweep,
+ * so the step never waits on a row while it holds the dispatch lock and the rows before it (CHAL1 S1).
+ * Never waiting on a row, it cannot be part of a deadlock, so no lock order is needed.
  */
 export const CLOSE = `WITH t AS (
     SELECT d.mfc_id,
@@ -84,8 +86,7 @@ export const CLOSE = `WITH t AS (
      WHERE d.mfc_id = ANY($2::text[] || $3::text[])
        AND ((d.mfc_id = ANY($2::text[]) AND d.state IN ('pending', 'dispatched'))
          OR (d.mfc_id = ANY($3::text[]) AND ${DUE_ON('d')}))
-     ORDER BY d.mfc_id
-       FOR UPDATE)
+       FOR UPDATE SKIP LOCKED)
   UPDATE mfc_demand d SET state = t.next FROM t WHERE d.mfc_id = t.mfc_id RETURNING t.next`;
 
 export interface CloseCounts {
@@ -143,7 +144,7 @@ export async function closeDemand(client: SqlClient, deps: CloseDeps): Promise<{
     }
     return { counts };
   } catch (err) {
-    // A wait past lockWaitMs, on the run's lock or on a row an import holds, is 'busy'.
+    // A wait past lockWaitMs on the run's lock is 'busy' (CLOSE skips held rows; mfc_known's writers are single statements).
     return { counts: { ...counts, close: (err as { code?: unknown }).code === LOCK_NOT_AVAILABLE ? 'busy' : 'failed' }, cause: err };
   }
 }

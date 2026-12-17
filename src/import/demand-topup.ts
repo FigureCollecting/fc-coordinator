@@ -90,6 +90,12 @@ export const TOPUP_LOCK_KEY = (BigInt(DISPATCH_LOCK_KEY) + 1n).toString();
 const LOCK_TIMEOUT_MS = 5_000;
 
 const DAY = "coalesce($1::date, (now() AT TIME ZONE 'UTC')::date)";
+/**
+ * The database's UTC day, read ONCE at the start of a sweep and passed to every step (CHAL1 S2): a
+ * sweep running at midnight then writes all its quota rows on the day it read, never a next-day row
+ * the next day's top-up would take for a full one.
+ */
+export const SWEEP_DAY = "SELECT to_char((now() AT TIME ZONE 'UTC')::date, 'YYYY-MM-DD') AS day";
 /** Below every member id: the first batch's keyset. */
 const FIRST_MEMBER = '00000000-0000-0000-0000-000000000000';
 
@@ -123,7 +129,7 @@ export interface TopupDeps {
   lockTimeoutMs?: number;
   /** The spine's now_iso. */
   now?: () => Date;
-  /** The UTC day "YYYY-MM-DD" (tests); unset = the database's own. */
+  /** The UTC day "YYYY-MM-DD" (tests); unset = the database's own, read once a sweep (SWEEP_DAY). */
   day?: () => string;
   /** The member's daily quota (DEMAND_DAILY_QUOTA, the import's); unset = the default. */
   quota?: number;
@@ -259,7 +265,8 @@ async function topUpMember(deps: TopupDeps, client: SqlClient, userId: string, d
 
 /** Step 3 (head of this file): fill a short queue up to two hours, split evenly over the members whose day is full. */
 async function releaseExtra(deps: TopupDeps, client: SqlClient, day: string | null, counts: TopupCounts, perHour: number, stopping: () => boolean): Promise<void> {
-  if (perHour === 0) return;
+  // A daily quota of 0 releases nothing, the extra included (CHAL1 S3).
+  if (perHour === 0 || (deps.quota ?? DEFAULT_DEMAND_DAILY_QUOTA) === 0) return;
   const pending = (await client.query<{ n: number }>(PENDING, [perHour])).rows[0]?.n ?? 0;
   if (pending >= perHour) return;
   let remaining = 2 * perHour - pending;
@@ -291,7 +298,6 @@ export async function sweepDemand(deps: TopupDeps): Promise<TopupCounts> {
     extra_members: 0,
     extra_added: 0,
   };
-  const day = deps.day?.() ?? null;
   const stopping = deps.stopping ?? (() => false);
   const perHour = deps.dispatchPerHour;
   const client = await deps.db.connect();
@@ -299,6 +305,7 @@ export async function sweepDemand(deps: TopupDeps): Promise<TopupCounts> {
     const [lock] = (await client.query<{ got: boolean }>('SELECT pg_try_advisory_lock($1) AS got', [TOPUP_LOCK_KEY])).rows;
     if (lock?.got !== true) return report(deps.log, { ...counts, stopped: 'busy' });
     try {
+      const day = deps.day?.() ?? (await client.query<{ day: string }>(SWEEP_DAY)).rows[0]!.day;
       let cause: unknown;
       if (perHour !== undefined) {
         const step = await closeDemand(client, {
