@@ -33,7 +33,7 @@ describe('migrations — numbered-SQL doctrine', () => {
     // refuses a back-dated prefix (exit 6), so this file can never be added
     // later to a database that has already applied 0001 — it is 0000 or it is a
     // hand-run psql nobody can prove.
-    expect(files).toEqual(['0000_grants.sql', '0001_identity.sql', '0002_collection.sql', '0003_sync.sql', '0004_sync_transactions.sql', '0005_import.sql', '0006_import_reimport.sql', '0007_display_restriction.sql', '0008_mask_store_revocation.sql', '0009_late_edit_indexes.sql', '0010_account_pref_retention.sql', '0011_mfc_demand.sql', '0012_demand_quota_order.sql', '0013_mfc_known.sql']);
+    expect(files).toEqual(['0000_grants.sql', '0001_identity.sql', '0002_collection.sql', '0003_sync.sql', '0004_sync_transactions.sql', '0005_import.sql', '0006_import_reimport.sql', '0007_display_restriction.sql', '0008_mask_store_revocation.sql', '0009_late_edit_indexes.sql', '0010_account_pref_retention.sql', '0011_mfc_demand.sql', '0012_demand_quota_order.sql', '0013_mfc_known.sql', '0014_demand_dispatched_index.sql']);
   });
 
   it('contains no transaction control — the runner owns the boundaries (psql -1)', () => {
@@ -62,7 +62,7 @@ describe('migrations — numbered-SQL doctrine', () => {
     // Without the -1 wrapper a failure leaves the statements before it committed, so the re-run
     // must step over them (migrate.sh writes the ledger row only after the whole file).
     const noTx = files.filter((f) => NO_TX.test(readFileSync(path.join(MIGRATIONS, f), 'utf8')));
-    expect(noTx).toEqual(['0009_late_edit_indexes.sql']);
+    expect(noTx).toEqual(['0009_late_edit_indexes.sql', '0014_demand_dispatched_index.sql']);
     for (const file of noTx) {
       const sql = readFileSync(path.join(MIGRATIONS, file), 'utf8').replace(/--[^\n]*/g, '');
       for (const m of sql.matchAll(/CREATE\s+(UNIQUE\s+)?INDEX\b[^;]*/gi)) expect(m[0], file).toMatch(/CONCURRENTLY IF NOT EXISTS/);
@@ -119,10 +119,10 @@ describe('migrations — applied by scripts/migrate.sh against a real Postgres',
     await pg?.stop();
   });
 
-  it('applies all fourteen migrations in one run and records them in the ledger', async () => {
+  it('applies all fifteen migrations in one run and records them in the ledger', async () => {
     const run = await migrate();
     expect(run.exitCode).toBe(0);
-    expect(run.output).toContain('applied=14 skipped=0');
+    expect(run.output).toContain('applied=15 skipped=0');
 
     const ledger = await asMigratorDb('SELECT filename FROM schema_migrations ORDER BY filename');
     expect(ledger.stdout.trim().split('\n')).toEqual([
@@ -140,13 +140,14 @@ describe('migrations — applied by scripts/migrate.sh against a real Postgres',
       '0011_mfc_demand.sql',
       '0012_demand_quota_order.sql',
       '0013_mfc_known.sql',
+      '0014_demand_dispatched_index.sql',
     ]);
   });
 
   it('is a no-op on re-run', async () => {
     const run = await migrate();
     expect(run.exitCode).toBe(0);
-    expect(run.output).toContain('applied=0 skipped=14');
+    expect(run.output).toContain('applied=0 skipped=15');
   });
 
   describe('0009_late_edit_indexes', () => {
@@ -809,7 +810,7 @@ describe('migrations — applied by scripts/migrate.sh against a real Postgres',
   it('still exits 0 on a correctly named directory', async () => {
     const run = await migrate();
     expect(run.exitCode).toBe(0);
-    expect(run.output).toContain('applied=0 skipped=14');
+    expect(run.output).toContain('applied=0 skipped=15');
   });
 
   it('refuses the whole run when an applied migration has been edited on disk', async () => {

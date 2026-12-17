@@ -6,7 +6,9 @@
 // (import_row_base: user, N, head ph(N)), checked in the same statement. An id a caller merely names
 // (a forged ph(M), an exact-match lookup of an id they never imported) is never recorded. R must be a
 // real head: never of the placeholder format (PH_FORMAT, the very pattern of 0013's CHECK, so the code
-// and the CHECK cannot disagree; CHAL1 N1).
+// and the CHECK cannot disagree; CHAL1 N1). The demand sweep (U3-5, recordKnownDemand below) has no
+// member: it records a pair whose N is in mfc_demand, which only ever holds ids recorded from some
+// member's placeholder row base.
 //
 // HOW: ONE statement, on the caller's client, never inside a transaction that writes a member's rows
 // (0013's header). A pair whose row already names that head never reaches the upsert, so a repeat
@@ -30,19 +32,49 @@ const RECORD = `INSERT INTO mfc_known AS k (mfc_id, head_id)
   ON CONFLICT (mfc_id) DO UPDATE SET head_id = EXCLUDED.head_id WHERE k.head_id IS DISTINCT FROM EXCLUDED.head_id
   RETURNING 1`;
 
+// U3-5: the demand sweep's writer (./demand-close.ts). Its ids come from mfc_demand, never from a
+// caller: every row there was recorded from some member's placeholder row base (./demand.ts), so
+// "some member held ph(N)" is checked as "N is in mfc_demand" (a primary-key probe). Matching
+// import_row_base by id across members would scan that table: it has no index without the member.
+const RECORD_DEMAND = `INSERT INTO mfc_known AS k (mfc_id, head_id)
+  SELECT x.id, x.head::uuid
+    FROM unnest($1::text[], $2::text[]) AS x(id, head)
+   WHERE EXISTS (SELECT 1 FROM mfc_demand d WHERE d.mfc_id = x.id)
+     AND NOT EXISTS (SELECT 1 FROM mfc_known s WHERE s.mfc_id = x.id AND s.head_id = x.head::uuid)
+   ORDER BY x.id
+  ON CONFLICT (mfc_id) DO UPDATE SET head_id = EXCLUDED.head_id WHERE k.head_id IS DISTINCT FROM EXCLUDED.head_id
+  RETURNING 1`;
+
+/** The pairs worth writing, by id: on shape, a real head, the first head an id is named with. */
+function realPairs(pairs: Iterable<readonly [string, string]>): { ids: string[]; heads: string[] } {
+  const heads = new Map<string, string>();
+  for (const [id, head] of pairs) {
+    if (!heads.has(id) && DEMAND_ID_SHAPE.test(id) && isUuid(head) && !PH_FORMAT.test(head)) heads.set(id, head);
+  }
+  const ids = [...heads.keys()].sort();
+  return { ids, heads: ids.map((id) => heads.get(id)!) };
+}
+
 /**
  * Record N -> R for each pair (MFC id N, real head R) whose ph(N) the member holds as a row base: see
  * the head of this file. Pairs off shape are dropped; an id named twice keeps its first head. No pair
  * left, or a member id that is no uuid: no query. Returns the rows written.
  */
 export async function recordKnown(db: SqlClient, userId: string, pairs: Iterable<readonly [string, string]>): Promise<number> {
-  const heads = new Map<string, string>();
-  for (const [id, head] of pairs) {
-    if (!heads.has(id) && DEMAND_ID_SHAPE.test(id) && isUuid(head) && !PH_FORMAT.test(head)) heads.set(id, head);
-  }
-  if (heads.size === 0 || !isUuid(userId)) return 0;
-  const ids = [...heads.keys()].sort();
-  const { rows } = await db.query(RECORD, [userId, ids, ids.map((id) => heads.get(id)!), ids.map((id) => ph('mfc', id))]);
+  const { ids, heads } = realPairs(pairs);
+  if (ids.length === 0 || !isUuid(userId)) return 0;
+  const { rows } = await db.query(RECORD, [userId, ids, heads, ids.map((id) => ph('mfc', id))]);
+  return rows.length;
+}
+
+/**
+ * Record N -> R for each pair whose N is in mfc_demand (the demand sweep, no member): the same
+ * filtering, the same one statement in id order, the same "a repeat writes nothing". Returns the rows written.
+ */
+export async function recordKnownDemand(db: SqlClient, pairs: Iterable<readonly [string, string]>): Promise<number> {
+  const { ids, heads } = realPairs(pairs);
+  if (ids.length === 0) return 0;
+  const { rows } = await db.query(RECORD_DEMAND, [ids, heads]);
   return rows.length;
 }
 
