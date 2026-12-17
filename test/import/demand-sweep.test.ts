@@ -265,6 +265,24 @@ describe('E1: close-first', () => {
     }
     expect(await knownRows()).toEqual({ [a]: headOf(a) });
   });
+
+  it('mfc_known is written in id order whatever join the planner picks, so its writers lock rows in one order (CHAL1 S5 K2)', async () => {
+    const list = ids(300);
+    // A large mfc_demand, no nested loop or merge join, and a tiny work_mem: the hash join on mfc_demand
+    // runs in batches and returns the pairs batch by batch, not in the order they were given.
+    await seedDemand(list);
+    await db.admin.query("INSERT INTO mfc_demand (mfc_id, state, dispatches) SELECT g::text, 'pending', 0 FROM generate_series(1, 50000) g");
+    await db.admin.query('ANALYZE mfc_demand');
+    const written = await transaction(db.app, async (tx) => {
+      await tx.query('SET LOCAL enable_nestloop = off');
+      await tx.query('SET LOCAL enable_mergejoin = off');
+      await tx.query("SET LOCAL work_mem = '64kB'");
+      expect(await recordKnownDemand(tx, list.map((id) => [id, headOf(id)] as const))).toBe(300);
+      // Insert order is heap order within the one transaction.
+      return (await tx.query<{ mfc_id: string }>('SELECT mfc_id FROM mfc_known WHERE mfc_id = ANY($1::text[]) ORDER BY ctid', [list])).rows.map((r) => r.mfc_id);
+    });
+    expect(written).toEqual([...list].sort());
+  });
 });
 
 describe('E2: at most 3 sends, at 0, 7 and 30 days, then exhausted', () => {

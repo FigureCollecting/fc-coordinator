@@ -470,4 +470,29 @@ describe('U2-TWIN-800 (U3-5): a field TAKE after the learn is MFC\'s last statem
     expect.soft(P.third, 'the import after the TAKE').toEqual(T.third);
     expect.soft(P.fig, 'the figure at the end').toEqual(T.fig);
   }, 240_000);
+
+  for (const choice of ['take', 'keep', 'per_copy'] as const) {
+    it(`${choice}: the answer writes field bases under the heads that held the field only; R, in the group since the learn, gets none (CHAL1 S5 N1)`, async () => {
+      const u = await SyncCaller.enrol(h);
+      const a = fresh();
+      ok(await u.importMfcExport({ csvText: mfcCsv([row(a)]), exportDate: '2026-12-01' }));
+      const { cursor } = await drain(u);
+      ok(await u.push({ clientId: randomUUID(), events: [edit(u, `occ/${importOccId(KEY, u.userId, a, 1)}/status`, { status: 'ordered' }, cursor)] }));
+      await sleep(1_100);
+      const second = ok(await u.importMfcExport({ csvText: mfcCsv([row(a, { count: '2' })]), exportDate: '2026-12-02' }));
+      const item = second.review.flatMap((g) => g.items)[0];
+      expect(item?.headId).toBe(ph('mfc', a));
+      // The spine learns a -> R: the answer's group is ph(a) and R, and R holds no field base.
+      known.set(a, headFor(a));
+      await sleep(1_100);
+      const { cursor: c2 } = await drain(u);
+      const body = choice === 'per_copy' ? { item: 'figure', rev: item?.rev ?? 'none', choice, copies: [] } : { item: 'figure', rev: item?.rev ?? 'none', choice };
+      const ans = ok(await u.push({ clientId: randomUUID(), events: [edit(u, `res/mfc/${item?.headId ?? 'none'}`, body, c2)] }));
+      expect(ans.results.map((r) => PushOutcome[r.outcome])).toEqual(['APPLIED']);
+      const bases = (
+        await db.admin.query<{ head: string; field: string }>('SELECT head_id::text AS head, field FROM import_field_base WHERE user_id = $1 ORDER BY 1, 2', [u.userId])
+      ).rows;
+      expect(bases).toEqual(['note', 'score', 'wishability'].map((field) => ({ head: ph('mfc', a), field })));
+    }, 240_000);
+  }
 });
