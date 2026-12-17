@@ -592,13 +592,14 @@ describe('a LATE edit whose import ran before the spine learned N (the frame hol
   }, 240_000);
 });
 
-describe('KNOWN LIMIT, for U3 to flip: a late edit under the card head, late for an import that ran before the spine learned N', () => {
+describe('U3-FLIP (flipped by U3-4): a late edit under the card head, late for an import that ran before the spine learned N', () => {
   // Twin differential seed 424 (FIX1.md). The import's frames hold no group (N unknown then); the device
   // got card R after the learn while its feed basis is older than that import. The twin replays the edit
-  // against R's frame; the placeholder member's edit is placed by LWW. This test RECORDS today's behaviour:
-  // once U3 records the spine's known ids, flip `todayDiffers` to false and the twin must be equal.
-  const todayDiffers = true;
-  it('U3-FLIP: the copy added under R is placed by time, not replayed; one copy status can differ from the twin', async () => {
+  // against R's frame. Until U3-4 the placeholder member's edit was placed by LWW (todayDiffers = true: one
+  // copy more). Now GetProducts records N -> R before the device gets R (INV-K) and Push replays the edit
+  // against ph(N)'s frame through mfc_known: the twin is equal.
+  const todayDiffers = false;
+  it('U3-FLIP: the copy added under R is replayed against ph(N)\'s frame, as the twin replays it against R\'s', async () => {
     const run = async (twin: boolean) => {
       const u = await SyncCaller.enrol(h);
       const [a] = ids(1, twin);
@@ -610,6 +611,8 @@ describe('KNOWN LIMIT, for U3 to flip: a late edit under the card head, late for
       const second = ok(await u.importMfcExport({ csvText: mfcCsv([row(a!, { count: '2' }), row(hit!)]), exportDate: '2026-12-10' }));
       // The spine learns a; the device fetches card R, but its feed is still at `seen`; it adds a copy under R.
       known.set(a!, headFor(a!));
+      // (The twin's device held R from the start.) GetProducts is the one way a device gets R for ph(a).
+      if (!twin) expect(ok(await u.getProducts({ refs: [phRef(a!)] })).products.map((p) => p.headId)).toEqual([headFor(a!)]);
       const occ = randomUUID();
       const stamp = () => canonicalVersion({ instant: new Date(Date.now() - 1_000), counter: (counter += 1), deviceId: u.deviceId });
       const late = ok(

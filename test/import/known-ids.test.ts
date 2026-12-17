@@ -12,6 +12,7 @@ import { Code, ConnectError } from '@connectrpc/connect';
 import { PushOutcome, SyncOp, canonicalVersion, type SyncEvent } from '@figurecollecting/fc-api-contract';
 import { GetProductsResponseSchema } from '@figurecollecting/ingest-contract/read';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { sweepDemand } from '../../src/import/demand-topup.js';
 import { ph } from '../../src/import/placeholder.js';
 import { SpineReadClient } from '../../src/spine/spineReadClient.js';
 import type { SqlClient } from '../../src/sync/store.js';
@@ -322,5 +323,32 @@ describe('D5 (CHAL2 P2): the answers of one Push ask the spine once', () => {
     expect(calls - before).toBeLessThanOrEqual(1);
     expect([...new Set(outcomes(res))]).toEqual(['STALE']);
     expect(refsAsked.length).toBeGreaterThan(0);
+  }, 240_000);
+});
+
+describe('D7: the daily top-up never looks up an id mfc_known holds, and records what it resolves', () => {
+  it('two known ids are never asked; one the spine learned is asked once, recorded, and not asked the next day', async () => {
+    const mine = [fresh(), fresh(), fresh(), fresh(), fresh(), fresh()];
+    const u = await holder(mine);
+    const [k1, k2, learned] = mine as [string, string, string];
+    // The next days' candidates: the import's queue rows and its day are cleared (as if the quota had held them back).
+    await db.admin.query('DELETE FROM mfc_demand WHERE mfc_id = ANY($1::text[])', [mine]);
+    await db.admin.query('DELETE FROM import_demand_quota WHERE user_id = $1', [u.userId]);
+    for (const id of [k1, k2, learned]) known.set(id, headFor(id));
+    // The device asked for k1 and k2: they are known.
+    ok(await u.getProducts({ refs: [phRef(k1), phRef(k2)] }));
+    expect(await knownRows(k1, k2)).toEqual([`${k1} ${headFor(k1)} true`, `${k2} ${headFor(k2)} true`]);
+    const log = { info: () => {}, warn: () => {}, error: () => {} };
+    const spineRead = new SpineReadClient(spine.baseUrl);
+    const sweep = async (day: string) => {
+      const from = refsAsked.length;
+      await sweepDemand({ db: db.app, spineRead, log, day: () => day });
+      return refsAsked.slice(from).filter((id) => mine.includes(id)).sort();
+    };
+    expect(await sweep('2041-03-01')).toEqual([...mine].filter((id) => id !== k1 && id !== k2).sort());
+    expect(await knownRows(learned)).toEqual([`${learned} ${headFor(learned)} true`]);
+    // The three unknown ones were queued; the next day nothing of the member's is asked again.
+    await db.admin.query('DELETE FROM mfc_demand WHERE mfc_id = ANY($1::text[])', [mine]);
+    expect(await sweep('2041-03-02')).toEqual(mine.slice(3).sort());
   }, 240_000);
 });

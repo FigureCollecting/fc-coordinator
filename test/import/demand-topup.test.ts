@@ -232,6 +232,7 @@ describe('B1: ids the spine already knows never hold the top-up back', () => {
     const mine = new Set(list);
     let day = '2040-01-01';
     let done = 0;
+    const start = asked.length;
     for (let d = 1; d <= 40 && done === 0; d += 1) {
       day = dayAfter(day, 1);
       const from = asked.length;
@@ -240,9 +241,13 @@ describe('B1: ids the spine already knows never hold the top-up back', () => {
       if ((await demandHas(unknown)).length === unknown.length) done = d;
     }
     await unseed([userId]);
-    // Window 9 is a start every 10 days and gives 500 a visit: the 4th visit, day 31 to 40, ends it.
-    expect(done, 'the day the last unknown id was queued').toBeGreaterThan(30);
-    expect(done).toBeLessThanOrEqual(40);
+    // Before U3-4 a known id stayed a candidate for good: window 9 (a start every 10 days, 500 a visit)
+    // ended it on day 31 to 40. Now each id is looked up once (a known one is kept in mfc_known): 18,000
+    // known ids at 2,000 a day take 9 days, and the unknown ids are queued as their windows start.
+    const times = new Map<string, number>();
+    for (const id of asked.slice(start)) if (mine.has(id)) times.set(id, (times.get(id) ?? 0) + 1);
+    expect(Math.max(...times.values()), 'lookups of one id').toBe(1);
+    expect(done, 'the day the last unknown id was queued').toBeLessThanOrEqual(13);
   }, 600_000);
 
   it('19,999 known ids and the one unknown id last: queued within 10 days (it is the 2,000th lookup of its window)', async () => {

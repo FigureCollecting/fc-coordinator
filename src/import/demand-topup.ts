@@ -10,7 +10,9 @@
 //     recorded demand, or an earlier sweep, wrote one). So a member waits at most from UTC midnight to
 //     the end of the next sweep; one skipped (below) is tried again by the next sweep.
 //   - Per member: the day's candidates are the first C of their placeholder row bases whose id is not
-//     in mfc_demand in any state, in THE WINDOW's order (below), exactly as 1df1785 takes them; THEN
+//     in mfc_demand in any state nor in mfc_known (U3-4: the spine knows it; ./known.ts), in THE
+//     WINDOW's order (below), exactly as 1df1785 takes them (an id the lookup resolves is recorded in
+//     mfc_known, in a statement of its own before the member's transaction, so it is asked once); THEN
 //     the starting window's ids among them go first, Owned, Ordered, Wished (U3-1), then the ids past
 //     it, by class; window order within a class. The spine is asked about them in that order, OUTSIDE
 //     any transaction (an id it knows is never asked of MFC again), 500 at a time, stopping once the
@@ -52,6 +54,7 @@ import { errorCause } from '../platform/errorCause.js';
 import { boundLockWaits, lockUser, transaction, type SqlClient, type SyncPool } from '../sync/store.js';
 import { DEFAULT_DEMAND_DAILY_QUOTA, recordDemand, type DemandAsk } from './demand.js';
 import { DISPATCH_LOCK_KEY } from './demand-dispatch.js';
+import { recordKnown } from './known.js';
 import { PH_HIGH, PH_LOW, isPlaceholderOf } from './placeholder.js';
 import { resolveMfcIds } from './resolve.js';
 
@@ -132,6 +135,7 @@ const CANDIDATES = `WITH b AS (
     SELECT b.mfc_id, b.head, b.kind,
            (b.pos - ((coalesce($5::date, (now() AT TIME ZONE 'UTC')::date) - date '1970-01-01') % ((b.n + $4 - 1) / $4)) * $4 + b.n) % b.n AS r
       FROM b WHERE NOT EXISTS (SELECT 1 FROM mfc_demand d WHERE d.mfc_id = b.mfc_id)
+               AND NOT EXISTS (SELECT 1 FROM mfc_known k WHERE k.mfc_id = b.mfc_id)
      ORDER BY r LIMIT $4)
   SELECT w.mfc_id, w.head, w.kind FROM w
   ORDER BY w.r >= $4, CASE w.kind WHEN 'owned' THEN 0 WHEN 'ordered' THEN 1 ELSE 2 END, w.r`;
@@ -157,6 +161,7 @@ async function topUpMember(deps: TopupDeps, client: SqlClient, userId: string, d
   const used = (await client.query<{ released: number }>(LEFT, [day, userId])).rows[0]?.released ?? 0;
   const left = quota - used;
   const ask: DemandAsk[] = [];
+  const learned = new Map<string, string>();
   try {
     // Past the ids the spine knows, 500 at a time, until the day's quota is covered.
     for (let at = 0; at < candidates.length && ask.length < left; at += TOPUP_LOOKUP_CHUNK) {
@@ -164,7 +169,11 @@ async function topUpMember(deps: TopupDeps, client: SqlClient, userId: string, d
       const heads = await resolveMfcIds(deps.spineRead, chunk.map((c) => c.id), now().toISOString());
       counts.looked_up += chunk.length;
       ask.push(...chunk.filter((c) => !heads.has(c.id)));
+      for (const [id, head] of heads) learned.set(id, head);
     }
+    // What the spine knows is kept (./known.ts), so it is never a candidate again: on the sweep's own
+    // connection, before the member's transaction, whose xid would join the rows to the member.
+    await recordKnown(client, userId, learned, day);
     counts.added += await transaction(deps.db, async (tx) => {
       await boundLockWaits(tx, deps.lockTimeoutMs ?? LOCK_TIMEOUT_MS);
       await lockUser(tx, userId);

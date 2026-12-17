@@ -42,10 +42,17 @@
 //
 // Units: one push's edits to one copy's head, status, collection and disposal are one unit; every
 // other edit is a unit with the push's other edits of its key. A unit is held or replayed whole.
+//
+// KNOWN IDS (IMPORT-FILL U3-4, ./known.ts): an edit under a real head R that no import framed since
+// its basis, where mfc_known resolves an id N to R and the member holds ph(N) as a row base, is an
+// edit to ph(N)'s figure: its device got card R for ph(N) from GetProducts, which recorded N -> R
+// first (INV-K), and groups the two. It is late on ph(N)'s frames as it would be on R's had the spine
+// known N at those imports, and each such frame reads R as one of its figure's heads. No spine call.
 import { SERVER_DEVICE_ID, canonicalVersion, compareVersion, parseUserFacetKey } from '@figurecollecting/fc-api-contract';
 import type { HoldPolicy, LateOutcome, PushedEdit } from '../sync/service.js';
 import { applyEvent, feedHead, serverNow, type Facet, type FeedTransaction, type SqlClient } from '../sync/store.js';
 import { FIELDS, bytewise, stable, type CopyBase, type OccIdOf } from './figure.js';
+import { placeholdersOfKnown } from './known.js';
 import { importOccId } from './occ.js';
 import type { KeptCopy, Plan, Row } from './plan.js';
 import {
@@ -179,6 +186,26 @@ function onFigures(frames: readonly FrameRow[], placed: readonly Placed[]): Fram
   return [...out.values()];
 }
 
+/**
+ * KNOWN IDS (head of this file): each real head R no frame row names, which mfc_known resolves to the
+ * member's ph(N), is read as ph(N) on the edits, and each of ph(N)'s own frames (not one it shares
+ * under another figure) gains R among its figure's other heads.
+ */
+function onKnown(frames: readonly FrameRow[], placed: readonly Placed[], known: ReadonlyMap<string, readonly string[]>): FrameRow[] {
+  const framedHeads = new Set(frames.map((f) => f.head));
+  const extra = new Map<string, string[]>();
+  for (const [R, phs] of known) {
+    if (framedHeads.has(R)) continue;
+    for (const p of phs) extra.set(p, [...(extra.get(p) ?? []), R]);
+    for (const t of placed) t.heads = unique(t.heads.flatMap((hd) => (hd === R ? phs : [hd])));
+  }
+  return frames.map((f) => {
+    const Rs = extra.get(f.head);
+    if (Rs === undefined || f.before === null || f.before.figure !== undefined) return f;
+    return { ...f, before: { ...f.before, alias: unique([...(f.before.alias ?? []), ...Rs]) } };
+  });
+}
+
 type FacetRow = { facet_key: string; version: string; op: 'upsert' | 'delete'; payload: string };
 const toFacets = (rows: FacetRow[]) => new Map(rows.map((r): [string, Facet] => [r.facet_key, { facetKey: r.facet_key, version: r.version, op: r.op, payload: r.payload }]));
 
@@ -273,7 +300,9 @@ export function createLatePolicy(occIdKey: Uint8Array | null): HoldPolicy {
     // The late edits, by figure: an edit is late on S when its basis is before a settled frame of S.
     const framed = placed.filter((t) => t.heads.length > 0);
     const minBasis = framed.reduce((m, t) => (t.e.basisSeq < m ? t.e.basisSeq : m), BigInt(last[0]!.seq));
-    const frames = onFigures(await readFrames(tx, userId, unique(framed.flatMap((t) => t.heads)), minBasis), framed);
+    const heads = unique(framed.flatMap((t) => t.heads));
+    const known = await placeholdersOfKnown(tx, userId, heads);
+    const frames = onFigures(onKnown(await readFrames(tx, userId, unique([...heads, ...[...known.values()].flat()]), minBasis), framed, known), framed);
     const lateOn = new Map<string, Placed[]>();
     const figuresOfUnit = new Map<string, Set<string>>();
     for (const t of framed) {

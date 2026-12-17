@@ -23,8 +23,8 @@ import { canonicalVersion, SERVER_DEVICE_ID } from '@figurecollecting/fc-api-con
 import { applyEvent, readFacet, serverNow, type Facet, type FeedTransaction, type SqlClient } from '../sync/store.js';
 import { decide, emptyEffect, finalKinds, keepEffect, keptByAnswer, keptEndedByRealign, KINDS, lackedRows, mergeEffects, mfcField, realign, takeEffect, View, type Effect } from './figure.js';
 import { importOccId } from './occ.js';
-import { Code, ConnectError } from '@connectrpc/connect';
 import type { SpineCatalog } from '../connect/catalog.js';
+import { knownHeads, recordKnown } from './known.js';
 import { aliasState, phOf } from './alias.js';
 import { ph, unph } from './placeholder.js';
 import { resolveMfcIds } from './resolve.js';
@@ -55,8 +55,8 @@ export interface ImportHooks {
   answer(tx: SqlClient, userId: string, edit: Facet, feed: FeedTransaction, live?: LiveGroups): Promise<{ applied: boolean; current: Facet | undefined } | undefined>;
   /**
    * Before the Push takes the user's lock: for each figure S a res/mfc/{S} key of the Push answers, the
-   * heads its placeholders have NOW, the spine asked fresh (./alias.ts). Never throws; a figure whose
-   * placeholders the spine could not be asked about is 'unavailable', and its answer is refused.
+   * heads its placeholders have NOW (./alias.ts): mfc_known first, one spine lookup for the rest. The
+   * spine unavailable: mfc_known alone (./known.ts INV-K). Throws only on a database fault.
    */
   prepare(db: SqlClient, userId: string, facetKeys: readonly string[]): Promise<LiveGroups>;
   /** After a Push's edits are applied: a knowing keep the user's own edit ends (the copy left its kind or figure). */
@@ -68,10 +68,10 @@ export interface ImportHooks {
 }
 
 /**
- * By answered figure S: S's other heads now (each placeholder of S's figure and the head the spine
- * resolves its id to), or 'unavailable'. A figure that touches no placeholder is absent: no lookup.
+ * By answered figure S: S's other heads now (each placeholder of S's figure and the head its id is
+ * known or resolved to). A figure that touches no placeholder is absent: no lookup.
  */
-export type LiveGroups = ReadonlyMap<string, readonly string[] | 'unavailable'>;
+export type LiveGroups = ReadonlyMap<string, readonly string[]>;
 
 const ANSWER_KEY = /^res\/mfc\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/;
 
@@ -109,8 +109,9 @@ const isKind = (s: string | undefined): s is Kind => (KINDS as readonly (string 
 export function createImportHooks(occIdKey: Uint8Array | null, spineRead: SpineCatalog | null = null, now: () => Date = () => new Date()): ImportHooks {
   return {
     async prepare(db, userId, facetKeys) {
-      const out = new Map<string, readonly string[] | 'unavailable'>();
+      const out = new Map<string, readonly string[]>();
       const figures = new Set(facetKeys.flatMap((k) => ANSWER_KEY.exec(k)?.slice(1, 2) ?? []));
+      const phIdsOf = new Map<string, Set<string>>();
       for (const S of figures) {
         // The ids of S's placeholders: S itself, a placeholder its import grouped with it, and each row
         // of S whose placeholder the member holds a copy or a figure value under.
@@ -121,14 +122,26 @@ export function createImportHooks(occIdKey: Uint8Array | null, spineRead: SpineC
           if (id !== null) phIds.add(id);
         }
         for (const p of await heldOf(db, userId, [...ids].filter((id) => !phIds.has(id)).flatMap((id) => phOf(id) ?? []))) phIds.add(unph(p)!);
-        if (phIds.size === 0) continue;
-        try {
-          const real = await resolveMfcIds(spineRead, [...phIds], now().toISOString());
-          const heads = [...phIds].flatMap((id) => [ph('mfc', id), ...(real.has(id) ? [real.get(id)!] : [])]);
-          out.set(S, [...new Set(heads)].filter((hd) => hd !== S));
-        } catch {
-          out.set(S, 'unavailable');
-        }
+        if (phIds.size > 0) phIdsOf.set(S, phIds);
+      }
+      if (phIdsOf.size === 0) return out;
+      // What the coordinator knows (./known.ts) first, then ONE lookup for the rest (200 ids a spine call,
+      // CHAL2 S-b). The spine down: what it knows alone (CHAL2 S-a). By INV-K no device holds R for a
+      // ph(N) mfc_known lacks, so the group a device sees is decided either way.
+      const all = [...new Set([...phIdsOf.values()].flatMap((s) => [...s]))];
+      const real = await knownHeads(db, all);
+      let fresh = new Map<string, string>();
+      try {
+        fresh = await resolveMfcIds(spineRead, all.filter((id) => !real.has(id)), now().toISOString());
+      } catch {
+        // Unavailable: decided from mfc_known.
+      }
+      for (const [id, hd] of fresh) real.set(id, hd);
+      // What the lookup learned is kept for the member's own placeholders; a failed write changes no answer.
+      await recordKnown(db, userId, fresh).catch(() => 0);
+      for (const [S, phIds] of phIdsOf) {
+        const heads = [...phIds].flatMap((id) => [ph('mfc', id), ...(real.has(id) ? [real.get(id)!] : [])]);
+        out.set(S, [...new Set(heads)].filter((hd) => hd !== S));
       }
       return out;
     },
@@ -146,9 +159,7 @@ export function createImportHooks(occIdKey: Uint8Array | null, spineRead: SpineC
 
       // A placeholder's figure is answered whole (./alias.ts): the heads the import that decided it
       // grouped (its frame), and the heads its placeholders have now (`live`, asked before the lock).
-      // Never on a partial group: when the spine could not be asked, the Push is refused, retryable.
       const fresh = live?.get(S);
-      if (fresh === 'unavailable') throw new ConnectError('the catalogue cannot be asked about this figure now: retry later', Code.Unavailable);
       const sideIds = await sideIdsOf(tx, userId, S);
       const frame = await lastFrame(tx, userId, S);
       const members = [...new Set([...(frame?.alias ?? []), ...(fresh ?? [])])];
