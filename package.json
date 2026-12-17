@@ -40,7 +40,7 @@
     "@opentelemetry/semantic-conventions": "^1.43.0",
     "ajv": "^8.20.0",
     "axios": "^1.20.0",
-    "fastify": "^5.12.5",
+    "fastify": "^5.12.6",
     "jose": "^6.2.12",
     "pg": "^8.23.0"
   },
@@ -50,11 +50,16 @@
     "@testcontainers/postgresql": "^12.1.0",
     "@types/node": "^26.4.0",
     "@types/pg": "^8.23.1",
-    "@vitest/coverage-v8": "^4.1.11",
+    "@vitest/coverage-v8": "^4.1.12",
     "fast-check": "^4.10.2",
     "testcontainers": "^12.1.0",
     "tsx": "^4.23.13",
     "typescript": "^6.0.3",
-    "vitest": "^4.1.11"
+    "vitest": "^4.1.12"
+  },
+  "overrides": {
+    "archiver-utils": {
+      "glob": "14.0.6"
+    }
   }
 }
