@@ -13,7 +13,10 @@ import { PushOutcome, SyncOp, canonicalVersion } from '@figurecollecting/fc-api-
 import { GetProductsResponseSchema } from '@figurecollecting/ingest-contract/read';
 import type pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { sweepDemand } from '../../src/import/demand-topup.js';
+import { CLOSE, CLOSE_DUE_CAP, CLOSE_RECENT_CAP, DUE, RECENT } from '../../src/import/demand-close.js';
+import { PICK, dispatchDemand } from '../../src/import/demand-dispatch.js';
+import { EXTRA_CANDIDATES, FULL, PENDING, sweepDemand } from '../../src/import/demand-topup.js';
+import { PH_HIGH, PH_LOW } from '../../src/import/placeholder.js';
 import { MAX_CSV_BYTES } from '../../src/import/service.js';
 import { PLACEHOLDER_BUDGET, ph, unph } from '../../src/import/placeholder.js';
 import { SpineReadClient } from '../../src/spine/spineReadClient.js';
@@ -343,5 +346,160 @@ describe('U3-2: one import is enough, and the lock is short', () => {
       (await db.admin.query<{ payload: string }>('SELECT payload FROM facet_state WHERE user_id = $1 AND facet_key = $2', [a.userId, k])).rows.map((r) => JSON.parse(r.payload) as object);
     expect(await facet(note)).toEqual([{ note: 'mine', ...DISPLAY }]);
     expect(await facet(key)).toMatchObject([{ name: 'Figure number 0 1/7 Scale' }]);
+  }, 300_000);
+});
+
+// U3-5 (the sweep v2, src/import/demand-close.ts and step 3 of src/import/demand-topup.ts). Last in this
+// file: each case clears the demand tables first. A simulated clock (deps.now, the dispatch stamp moved to it).
+describe('U3-5: the sweep v2 at scale', () => {
+  const quiet = { info: () => {}, warn: () => {}, error: () => {} };
+  async function clear(): Promise<void> {
+    for (const t of ['mfc_demand', 'mfc_known', 'import_demand_quota', 'import_row_base']) await db.admin.query(`DELETE FROM ${t}`);
+    known.clear();
+  }
+  async function member(list: readonly string[]): Promise<string> {
+    const userId = randomUUID();
+    await db.admin.query('INSERT INTO app_user (id) VALUES ($1)', [userId]);
+    await db.admin.query(
+      `INSERT INTO import_row_base (user_id, mfc_id, head_id, kind, count, fields, import_number)
+       SELECT $1, t.id, t.head, 'owned', 1, '{}'::jsonb, 1 FROM unnest($2::text[], $3::uuid[]) AS t(id, head)`,
+      [userId, list, list.map((id) => ph('mfc', id))],
+    );
+    return userId;
+  }
+
+  it('E3: an 8,000-figure first import at 400 an hour is all sent within the day it was imported (the daily quota alone: 4 days)', async () => {
+    await clear();
+    const list = Array.from({ length: 8_000 }, (_, i) => String(80_000_000 + i));
+    const userId = await member(list);
+    let sim = new Date('2031-04-01T00:00:00Z');
+    const day = '2031-04-01';
+    const deps = { db: db.app, spineRead: new SpineReadClient(spine.baseUrl), log: quiet, lockTimeoutMs: 5_000, dispatchPerHour: 400, now: () => sim, day: () => day };
+    let ticks = 0;
+    let sentAll = -1;
+    for (; ticks < 96 && sentAll < 0; ticks += 1) {
+      await sweepDemand(deps);
+      const sent: string[] = [];
+      await dispatchDemand(db.app, { scrapeUrl: 'http://127.0.0.1:9/ingest/scrape', perRun: 100, timeoutMs: 1_000 }, async (_c, url) => {
+        const id = url.slice(url.lastIndexOf('/') + 1);
+        sent.push(id);
+        known.add(id);
+        return 202;
+      });
+      await db.admin.query('UPDATE mfc_demand SET dispatched_at = $2::timestamptz WHERE mfc_id = ANY($1::text[])', [sent, sim.toISOString()]);
+      const { rows } = await db.admin.query<{ n: number }>("SELECT count(*)::integer AS n FROM mfc_demand WHERE state <> 'pending'");
+      if (rows[0]!.n === list.length) sentAll = ticks + 1;
+      sim = new Date(sim.getTime() + 15 * 60_000);
+    }
+    const released = (await db.admin.query<{ released: number }>('SELECT released FROM import_demand_quota WHERE user_id = $1', [userId])).rows[0]!.released;
+    // Six hours and a quarter later the sweep has closed every one of them (sent past 6 h, known).
+    for (let i = 0; i < 26; i += 1) {
+      await sweepDemand(deps);
+      sim = new Date(sim.getTime() + 15 * 60_000);
+    }
+    const states = (await db.admin.query<{ state: string; n: number }>('SELECT state, count(*)::integer AS n FROM mfc_demand GROUP BY state')).rows;
+    process.stdout.write(`U3-5 E3: 8,000 rows at 400/h: all sent after ${sentAll} runs (${(sentAll / 4).toFixed(2)} h); released that day ${released}\n`);
+    expect(sentAll).toBeGreaterThan(0);
+    expect(sentAll / 4).toBeLessThanOrEqual(21);
+    expect(released).toBe(8_000);
+    expect(states).toEqual([{ state: 'resolved', n: 8_000 }]);
+  }, 300_000);
+
+  it('E9: 100,000 demand rows: every hot query uses an index, and a sweep spends under 2 s in the database', async () => {
+    await clear();
+    const now = new Date('2031-05-01T12:00:00Z');
+    await db.admin.query(
+      `INSERT INTO mfc_demand (mfc_id, first_requested_on, last_requested_on, dispatched_at, dispatches, state, priority)
+       SELECT (50000000 + g)::text, date '2031-05-01' - (g % 30), date '2031-05-01' - (g % 30),
+              CASE WHEN g <= 300 THEN NULL ELSE $1::timestamptz - (g % 40) * interval '1 day' - (g % 24) * interval '1 hour' END,
+              CASE WHEN g <= 300 THEN 0 WHEN g > 90000 THEN 3 ELSE 1 + (g % 3) END,
+              CASE WHEN g <= 300 THEN 'pending' WHEN g <= 70000 THEN 'dispatched' WHEN g <= 90000 THEN 'resolved' ELSE 'exhausted' END,
+              g % 3
+         FROM generate_series(1, 100000) g`,
+      [now.toISOString()],
+    );
+    // At the most a sweep allows (1,200 an hour: 2,400 picks looked ahead), the queue short after the
+    // retries (300 + about 420 pending < 1,200), so step 3 runs too. A member at the 20,000 cap, half
+    // of it in mfc_demand, with a full day; four other members of 20,000 rows; the spine knows every 20th id.
+    const list = Array.from({ length: 20_000 }, (_, i) => String(i < 10_000 ? 50_000_000 + 1 + i * 2 : 51_000_000 + i));
+    const userId = await member(list);
+    for (let m = 0; m < 4; m += 1) {
+      // Served today already, nothing left to ask (released below the quota): neither due nor full.
+      const other = await member(Array.from({ length: 20_000 }, (_, i) => String(60_000_000 + m * 100_000 + i)));
+      await db.admin.query("INSERT INTO import_demand_quota (user_id, day, released) VALUES ($1, '2031-05-01', 0)", [other]);
+    }
+    await db.admin.query("INSERT INTO import_demand_quota (user_id, day, released) VALUES ($1, '2031-05-01', 2000)", [userId]);
+    for (let g = 1; g <= 100_000; g += 20) known.add(String(50_000_000 + g));
+    await db.admin.query('ANALYZE mfc_demand');
+    await db.admin.query('ANALYZE import_row_base');
+
+    const at = now.toISOString();
+    const knownIds = Array.from({ length: 2_000 }, (_, i) => String(50_000_000 + 1 + i * 20));
+    const dueIds = Array.from({ length: 1_000 }, (_, i) => String(50_040_001 + i * 25));
+    const cases: [string, string, unknown[]][] = [
+      ['PICK (2 h ahead)', PICK, [2_400]],
+      ['DUE', DUE, [at, CLOSE_DUE_CAP]],
+      ['RECENT', RECENT, [at, CLOSE_RECENT_CAP]],
+      ['PENDING', PENDING, [1_200]],
+      ['CLOSE', CLOSE, [at, knownIds, dueIds]],
+      ['FULL', FULL, ['2031-05-01', 2_000, 20_000]],
+      ['EXTRA_CANDIDATES', EXTRA_CANDIDATES, [userId, PH_LOW, PH_HIGH, 2_000]],
+    ];
+    const scans = (node: Record<string, unknown>): string[] => [
+      ...(node['Node Type'] === 'Seq Scan' ? [String(node['Relation Name'])] : []),
+      ...((node['Plans'] as Record<string, unknown>[] | undefined) ?? []).flatMap(scans),
+    ];
+    let planned = 0;
+    const report: string[] = [];
+    const client = await db.admin.connect();
+    try {
+      for (const [name, sql, values] of cases) {
+        await client.query('BEGIN');
+        const plan = (await client.query<{ 'QUERY PLAN': [{ Plan: Record<string, unknown>; 'Execution Time': number }] }>(`EXPLAIN (ANALYZE, FORMAT JSON) ${sql}`, values)).rows[0]!['QUERY PLAN'][0];
+        await client.query('ROLLBACK');
+        planned += plan['Execution Time'];
+        const seq = scans(plan.Plan).filter((r) => r === 'mfc_demand' || r === 'import_row_base' || r === 'mfc_known');
+        report.push(`${name}: ${plan['Execution Time'].toFixed(1)} ms, seq scans on hot tables: [${seq.join(', ')}]`);
+      }
+    } finally {
+      client.release();
+    }
+    process.stdout.write(`U3-5 E9 plans:\n  ${report.join('\n  ')}\n`);
+
+    // One whole sweep, every statement timed on its connection (the spine calls are not statements).
+    let dbMs = 0;
+    const timedPool = new Proxy(db.app, {
+      get(target, prop) {
+        if (prop !== 'connect') return Reflect.get(target, prop) as unknown;
+        return async () => {
+          const c = await target.connect();
+          return new Proxy(c, {
+            get(cc, p) {
+              if (p !== 'query') {
+                const v = Reflect.get(cc, p) as unknown;
+                return typeof v === 'function' ? (v as (...a: unknown[]) => unknown).bind(cc) : v;
+              }
+              return async (text: string, values?: unknown[]) => {
+                const t0 = performance.now();
+                try {
+                  return await cc.query(text, values);
+                } finally {
+                  dbMs += performance.now() - t0;
+                }
+              };
+            },
+          });
+        };
+      },
+    });
+    const counts = await sweepDemand({ db: timedPool, spineRead: new SpineReadClient(spine.baseUrl), log: quiet, lockTimeoutMs: 5_000, dispatchPerHour: 1_200, now: () => now, day: () => '2031-05-01' });
+    process.stdout.write(`U3-5 E9 sweep: ${dbMs.toFixed(0)} ms in the database; ${JSON.stringify(counts)}\n`);
+    for (const line of report) expect(line).toMatch(/\[\]$/);
+    expect(planned).toBeLessThan(2_000);
+    expect(dbMs).toBeLessThan(2_000);
+    expect(counts.close).toBe('done');
+    expect(counts.extra_members).toBe(1);
+    expect(counts.extra_added).toBeGreaterThan(0);
+    await clear();
   }, 300_000);
 });

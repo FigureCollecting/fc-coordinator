@@ -72,13 +72,18 @@ export const DUE = `SELECT d.mfc_id FROM mfc_demand d WHERE ${DUE_ON('d')} ORDER
 /** The sent rows past 6 hours, newest first. $1 the clock, $2 the cap. */
 export const RECENT = `SELECT mfc_id FROM mfc_demand WHERE state = 'dispatched' AND dispatched_at < $1::timestamptz - interval '6 hours'
   ORDER BY dispatched_at DESC, mfc_id DESC LIMIT $2`;
-/** The one write: $1 the clock, $2 the ids the spine knows, $3 the due ids it does not. Rows locked in id order. */
+/**
+ * The one write: $1 the clock, $2 the ids the spine knows, $3 the due ids it does not. Rows found by
+ * primary key (one ANY over both lists, so the plan is an index scan, never a scan of the table) and
+ * locked in id order.
+ */
 export const CLOSE = `WITH t AS (
     SELECT d.mfc_id,
            CASE WHEN d.mfc_id = ANY($2::text[]) THEN 'resolved' WHEN d.dispatches >= ${MAX_SENDS} THEN 'exhausted' ELSE 'pending' END AS next
       FROM mfc_demand d
-     WHERE (d.mfc_id = ANY($2::text[]) AND d.state IN ('pending', 'dispatched'))
-        OR (d.mfc_id = ANY($3::text[]) AND ${DUE_ON('d')})
+     WHERE d.mfc_id = ANY($2::text[] || $3::text[])
+       AND ((d.mfc_id = ANY($2::text[]) AND d.state IN ('pending', 'dispatched'))
+         OR (d.mfc_id = ANY($3::text[]) AND ${DUE_ON('d')}))
      ORDER BY d.mfc_id
        FOR UPDATE)
   UPDATE mfc_demand d SET state = t.next FROM t WHERE d.mfc_id = t.mfc_id RETURNING t.next`;

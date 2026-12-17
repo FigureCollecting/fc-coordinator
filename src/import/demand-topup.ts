@@ -167,17 +167,22 @@ const CANDIDATES = `WITH b AS (
   SELECT w.mfc_id, w.head, w.kind FROM w
   ORDER BY w.r >= $4, CASE w.kind WHEN 'owned' THEN 0 WHEN 'ordered' THEN 1 ELSE 2 END, w.r`;
 const LEFT = `SELECT released FROM import_demand_quota WHERE user_id = $2 AND day = ${DAY}`;
-/** Step 3's candidates: the member's placeholders not queued and not known, by class, then import and id. $4 = how many. */
-const EXTRA_CANDIDATES = `SELECT b.mfc_id, b.head_id::text AS head, b.kind FROM import_row_base b
+/**
+ * Step 3's candidates: the member's placeholders not queued and not known, by class, then import and
+ * id. $4 = how many. Each is probed by primary key (a scalar subquery the planner cannot turn into a
+ * hash anti-join), so the cost follows the member's rows, never the size of mfc_demand or mfc_known,
+ * which only grow (a resolved row stays).
+ */
+export const EXTRA_CANDIDATES = `SELECT b.mfc_id, b.head_id::text AS head, b.kind FROM import_row_base b
   WHERE b.user_id = $1 AND b.head_id BETWEEN $2::uuid AND $3::uuid
-    AND NOT EXISTS (SELECT 1 FROM mfc_demand d WHERE d.mfc_id = b.mfc_id)
-    AND NOT EXISTS (SELECT 1 FROM mfc_known k WHERE k.mfc_id = b.mfc_id)
+    AND (SELECT 1 FROM mfc_demand d WHERE d.mfc_id = b.mfc_id) IS NULL
+    AND (SELECT 1 FROM mfc_known k WHERE k.mfc_id = b.mfc_id) IS NULL
   ORDER BY CASE b.kind WHEN 'owned' THEN 0 WHEN 'ordered' THEN 1 ELSE 2 END, b.import_number, b.mfc_id
   LIMIT $4`;
-/** Pending rows, counted up to $1 (the pick's partial index; the step only asks "under an hour?"). */
-const PENDING = "SELECT count(*)::integer AS n FROM (SELECT 1 FROM mfc_demand WHERE state = 'pending' LIMIT $1) p";
+/** Pending rows, counted up to $1 in the pick's order, so the pick's partial index serves it (the step only asks "under an hour?"). */
+export const PENDING = "SELECT count(*)::integer AS n FROM (SELECT 1 FROM mfc_demand WHERE state = 'pending' ORDER BY first_requested_on + 2 * priority, mfc_id LIMIT $1) p";
 /** Members whose day is full: released at least the daily quota ($2) and below the member cap ($3). */
-const FULL = `SELECT user_id FROM import_demand_quota WHERE day = ${DAY} AND released >= $2 AND released < $3 ORDER BY user_id`;
+export const FULL = `SELECT user_id FROM import_demand_quota WHERE day = ${DAY} AND released >= $2 AND released < $3 ORDER BY user_id`;
 
 /** The sweep's one log line: counts only (and a failed step 1's error name and SQLSTATE), at warn when anything was skipped or failed. */
 function report(log: TopupLog, counts: TopupCounts, cause?: unknown): TopupCounts {
