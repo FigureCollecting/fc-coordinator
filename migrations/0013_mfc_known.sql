@@ -22,8 +22,11 @@
 -- WHAT IS LEFT (the same class 0012 states for mfc_demand): a row's xmin is the transaction that last
 -- wrote it, and ids written by one statement share it; rows written together also sit together on
 -- disk. So the table alone groups the ids one import, one top-up or one GetProducts batch (up to 200
--- refs) recorded: one member's ids, unnamed. learned_on adds the day. mfc_known must never be
--- exported or granted on its own without dropping xmin and ordering rows by mfc_id.
+-- refs) recorded: one member's ids, unnamed; checked_on moving once a day regroups them daily. learned_on
+-- adds the day: on a day when one member alone recorded ids, the rows first learned that day are theirs to
+-- anyone who also knows who imported that day (0011's k-anonymity by day). A KNOWN LIMIT, at the level of
+-- 0012's note on mfc_demand: no row names a member. mfc_known must never be exported or granted on its own
+-- without dropping xmin and ordering rows by mfc_id.
 --
 -- STALE R: the spine may merge R into another head later. A writer that sees N resolve elsewhere moves
 -- head_id; until then a reader sees the old R (Push maps an edit under the new head only once a
