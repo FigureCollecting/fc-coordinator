@@ -436,6 +436,9 @@ describe('E5: the spine down', () => {
     await seedDemand([c], { state: 'dispatched', dispatches: 3, sentAgo: 8 * DAY_MS });
     const m = await seedMember(extra);
     await markFull(m, Q);
+    // A member due for the day's top-up too: with the spine down it is not even started (one line, not two).
+    const dueList = ids(3);
+    await seedMember(dueList);
     known.set(a, headOf(a));
     const before = await snapshot();
     spineDown = true;
@@ -445,8 +448,9 @@ describe('E5: the spine down', () => {
     expect(lines).toHaveLength(1);
     expect(lines[0]).toMatchObject({ level: 'warn', obj: { event: 'demand.topup', close: 'spine_unavailable', error: 'ConnectError' } });
     spineDown = false;
-    expect(await sweep()).toMatchObject({ close: 'done', closed: 1, retried: 1, exhausted: 1, extra_added: 20 });
+    expect(await sweep()).toMatchObject({ close: 'done', closed: 1, retried: 1, exhausted: 1, members: 1, added: 3, extra_added: 20 });
     expect(await states([a, b, c])).toEqual({ [a]: 'resolved', [b]: 'pending', [c]: 'exhausted' });
+    expect(await queuedOf(dueList)).toEqual(dueList);
   });
 
   it('no spine configured is the same, unless there is nothing to look up', async () => {
