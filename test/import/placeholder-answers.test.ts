@@ -343,9 +343,18 @@ describe('A7 (U3-4, CHAL2 S-a): the spine unreachable at answer time', () => {
       // The spine learns a; the device asks for card R (GetProducts records a -> R) and adds a copy under R.
       known.set(a, headFor(a));
       expect(ok(await u.getProducts({ refs: [{ ref: { case: 'headId', value: ph('mfc', a) } }] })).products.map((p) => p.headId)).toEqual([headFor(a)]);
-      const { cursor: c1 } = await drain(u);
+      // The member moves their figure to card R: removes the import's copy of a and adds their own under R.
+      const { cursor: c1, events: seen } = await drain(u);
+      const mfcCopy = [...fold(seen).values()].find((e) => /^occ\/[^/]+\/head$/.test(e.facetKey) && payloadOf<{ head_id: string }>(e)?.head_id === ph('mfc', a))!;
+      const gone = mfcCopy.facetKey.split('/')[1]!;
+      const del = (facetKey: string) => ({ ...edit(u, facetKey, {}, c1), op: SyncOp.DELETE, payload: '' });
       const occ = randomUUID();
-      ok(await u.push({ clientId: randomUUID(), events: [edit(u, `occ/${occ}/head`, { head_id: headFor(a) }, c1), edit(u, `occ/${occ}/status`, { status: 'owned' }, c1)] }));
+      ok(
+        await u.push({
+          clientId: randomUUID(),
+          events: [del(`occ/${gone}/head`), del(`occ/${gone}/status`), edit(u, `occ/${occ}/head`, { head_id: headFor(a) }, c1), edit(u, `occ/${occ}/status`, { status: 'owned' }, c1)],
+        }),
+      );
       const { cursor: c2 } = await drain(u);
 
       spineDown = down;
@@ -361,14 +370,18 @@ describe('A7 (U3-4, CHAL2 S-a): the spine unreachable at answer time', () => {
       } finally {
         spineDown = false;
       }
-      // a is known: nothing is asked of the spine, up or down.
-      expect(spineCalls).toBe(calls);
+      const asked = spineCalls - calls;
       const all = fold((await drain(u)).events);
-      return { outcomes: answers.results.map((r) => PushOutcome[r.outcome]), a: shown(all, [headFor(a), ph('mfc', a)]), real: shown(all, [headFor(real)]) };
+      return { asked, seen: { outcomes: answers.results.map((r) => PushOutcome[r.outcome]), a: shown(all, [headFor(a), ph('mfc', a)]), real: shown(all, [headFor(real)]) } };
     };
     const up = await run(false);
     const down = await run(true);
-    expect(up.outcomes).toEqual(['APPLIED', 'APPLIED']);
-    expect(down).toEqual(up);
+    expect(up.seen.outcomes).toEqual(['APPLIED', 'APPLIED']);
+    // TAKE counts the member's copy under R toward MFC's Count 1, so it makes no new copy: one owned,
+    // the spine up or down (were R left out of the group, TAKE would add an MFC copy: two).
+    expect(up.seen.a.owned).toBe(1);
+    expect(down.seen).toEqual(up.seen);
+    // a is known: nothing is asked of the spine, up or down.
+    expect([up.asked, down.asked]).toEqual([0, 0]);
   }, 240_000);
 });
