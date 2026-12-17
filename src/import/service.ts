@@ -51,6 +51,7 @@ import {
 } from '../sync/store.js';
 import { aliasOf, aliasState, heldPlaceholders } from './alias.js';
 import { DEFAULT_DEMAND_DAILY_QUOTA, recordDemand } from './demand.js';
+import { knownHeads, recordKnown } from './known.js';
 import { importOccId } from './occ.js';
 import { decideRows, isPlaceholderOf, labelWrites } from './placeholder.js';
 import { CHANGE_ITEM_PREFIX, FIGURE_ITEM_PREFIX, planImport } from './plan.js';
@@ -65,6 +66,10 @@ export const MAX_CSV_BYTES = 2 * 1024 * 1024;
 /** The import waits this long for its user's lock, then answers UNAVAILABLE, as a Push does. */
 export const IMPORT_LOCK_TIMEOUT_MS = 5_000;
 const SITE = 'mfc';
+/** Passes (lookup, pre-write, transaction) an import makes while its known ids keep missing under the lock; then UNAVAILABLE. */
+export const KNOWN_PASSES = 3;
+/** Thrown under the lock when a placeholder the import maps to its real head is not in mfc_known: the transaction rolls back. */
+const NOT_RECORDED = new Error('a known id was not recorded before the lock');
 const DATE = /^(\d{4})-(\d{2})-(\d{2})$/;
 
 export interface ImportRoutesDeps {
@@ -131,14 +136,34 @@ export function createImportRoutes(deps: ImportRoutesDeps): (router: ConnectRout
     // the export no longer lists are looked up too: a figure the spine has learned is decided whole
     // even when MFC dropped its row (./alias.ts).
     const listed = new Set(asked);
-    const dropped = (await placeholderBases(deps.db, userId)).filter((b) => !listed.has(b.id) && isPlaceholderOf(b.head, b.id)).map((b) => b.id);
-    const heads = await resolveMfcIds(deps.spineRead, [...asked, ...dropped], now().toISOString());
+    let heads = new Map<string, string>();
+    const prepare = async (): Promise<void> => {
+      const bases = (await placeholderBases(deps.db, userId)).filter((b) => isPlaceholderOf(b.head, b.id));
+      const dropped = bases.filter((b) => !listed.has(b.id)).map((b) => b.id);
+      heads = await resolveMfcIds(deps.spineRead, [...asked, ...dropped], now().toISOString());
+      // What the spine resolved, for the member's placeholder row bases (INV-K, ./known.ts): in a statement
+      // of its own, BEFORE the import's transaction, whose xid would join the rows to the member. A member
+      // with no such base sends none. It failing fails the import whole, before anything is written.
+      const held = new Set(bases.map((b) => b.id));
+      await recordKnown(deps.db, userId, [...heads].filter(([id]) => held.has(id)));
+    };
 
     const write = async (tx: Parameters<Parameters<typeof transaction>[1]>[0]): Promise<ImportMfcExportResponse> => {
       await boundLockWaits(tx, lockTimeoutMs);
       await lockUser(tx, userId);
       const importNumber = (await lastImportNumber(tx, userId)) + 1;
       const read = await readImportState(tx, userId);
+      // INV-K under the lock: each id the import now decides as ph(N) with its real head R must be in
+      // mfc_known as N -> R. A placeholder base committed after the pre-write (another import or a revision
+      // of this member) was not recorded by it: roll back and pass again (never recorded in here).
+      const owed = [...heads].filter(([id]) => {
+        const base = read.rowBases.get(id);
+        return base !== undefined && isPlaceholderOf(base.head, id);
+      });
+      if (owed.length > 0) {
+        const recorded = await knownHeads(tx, owed.map(([id]) => id));
+        if (owed.some(([id, R]) => recorded.get(id) !== R)) throw NOT_RECORDED;
+      }
       const decided = decideRows(rows, heads, read.rowBases);
       const { unresolved } = decided;
       // A placeholder whose id the spine now knows is one figure with its real head (./alias.ts).
@@ -248,13 +273,20 @@ export function createImportRoutes(deps: ImportRoutesDeps): (router: ConnectRout
       });
     };
 
-    try {
-      return await transaction(deps.db, write);
-    } catch (err) {
-      if ((err as { code?: unknown }).code === LOCK_NOT_AVAILABLE) {
-        throw new ConnectError("this user's writes are held elsewhere: retry later", Code.Unavailable);
+    for (let pass = 1; ; pass += 1) {
+      await prepare();
+      try {
+        return await transaction(deps.db, write);
+      } catch (err) {
+        if (err === NOT_RECORDED) {
+          if (pass < KNOWN_PASSES) continue;
+          throw new ConnectError("this user's placeholders are changing: retry later", Code.Unavailable);
+        }
+        if ((err as { code?: unknown }).code === LOCK_NOT_AVAILABLE) {
+          throw new ConnectError("this user's writes are held elsewhere: retry later", Code.Unavailable);
+        }
+        throw err;
       }
-      throw err;
     }
   };
 

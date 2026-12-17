@@ -322,51 +322,105 @@ describe('A6: a placeholder MFC dropped, re-listed after the spine learned N (B1
   }, 240_000);
 });
 
-describe('A7: the spine unreachable at answer time', () => {
-  it('a placeholder item is refused UNAVAILABLE with nothing written, and answered once the spine is back; an item with no placeholder answers with 0 spine calls', async () => {
+describe('A7 (U3-4, CHAL2 S-a): the spine unreachable at answer time', () => {
+  it('a placeholder item is decided from mfc_known, exactly as with the spine up, with at most one spine call; an item with no placeholder too', async () => {
+    const run = async (down: boolean) => {
+      const u = await SyncCaller.enrol(h);
+      const a = fresh();
+      const real = fresh();
+      const hit = fresh();
+      known.set(hit, headFor(hit));
+      known.set(real, headFor(real));
+      ok(await u.importMfcExport({ csvText: mfcCsv([row(a, { score: '7/10' }), row(real, { score: '7/10' }), row(hit)]), exportDate: '2026-12-01' }));
+      const { cursor } = await drain(u);
+      ok(await u.push({ clientId: randomUUID(), events: [edit(u, `uf/${ph('mfc', a)}/score`, { score: 9 }, cursor), edit(u, `uf/${headFor(real)}/score`, { score: 9 }, cursor)] }));
+      await sleep(1_100);
+      const second = ok(await u.importMfcExport({ csvText: mfcCsv([row(a, { score: '8/10' }), row(real, { score: '8/10' }), row(hit)]), exportDate: '2026-12-02' }));
+      const items = second.review.flatMap((g) => g.items);
+      const onPh = items.find((i) => i.headId === ph('mfc', a))!;
+      const onReal = items.find((i) => i.headId === headFor(real))!;
+      expect([onPh, onReal].every((i) => i !== undefined)).toBe(true);
+      // The spine learns a; the device asks for card R (GetProducts records a -> R) and adds a copy under R.
+      known.set(a, headFor(a));
+      expect(ok(await u.getProducts({ refs: [{ ref: { case: 'headId', value: ph('mfc', a) } }] })).products.map((p) => p.headId)).toEqual([headFor(a)]);
+      // The member moves their figure to card R: removes the import's copy of a and adds their own under R.
+      const { cursor: c1, events: seen } = await drain(u);
+      const mfcCopy = [...fold(seen).values()].find((e) => /^occ\/[^/]+\/head$/.test(e.facetKey) && payloadOf<{ head_id: string }>(e)?.head_id === ph('mfc', a))!;
+      const gone = mfcCopy.facetKey.split('/')[1]!;
+      const del = (facetKey: string) => ({ ...edit(u, facetKey, {}, c1), op: SyncOp.DELETE, payload: '' });
+      const occ = randomUUID();
+      ok(
+        await u.push({
+          clientId: randomUUID(),
+          events: [del(`occ/${gone}/head`), del(`occ/${gone}/status`), edit(u, `occ/${occ}/head`, { head_id: headFor(a) }, c1), edit(u, `occ/${occ}/status`, { status: 'owned' }, c1)],
+        }),
+      );
+      const { cursor: c2 } = await drain(u);
+
+      spineDown = down;
+      const calls = spineCalls;
+      let answers;
+      try {
+        answers = ok(
+          await u.push({
+            clientId: randomUUID(),
+            events: [edit(u, `res/mfc/${onPh.headId}`, { item: 'figure', rev: onPh.rev, choice: 'take' }, c2), edit(u, `res/mfc/${onReal.headId}`, { item: 'figure', rev: onReal.rev, choice: 'keep' }, c2)],
+          }),
+        );
+      } finally {
+        spineDown = false;
+      }
+      const asked = spineCalls - calls;
+      const all = fold((await drain(u)).events);
+      return { asked, seen: { outcomes: answers.results.map((r) => PushOutcome[r.outcome]), a: shown(all, [headFor(a), ph('mfc', a)]), real: shown(all, [headFor(real)]) } };
+    };
+    const up = await run(false);
+    const down = await run(true);
+    expect(up.seen.outcomes).toEqual(['APPLIED', 'APPLIED']);
+    // TAKE counts the member's copy under R toward MFC's Count 1, so it makes no new copy: one owned,
+    // the spine up or down (were R left out of the group, TAKE would add an MFC copy: two).
+    expect(up.seen.a).toMatchObject({ owned: 1 });
+    expect(down.seen).toEqual(up.seen);
+    // One lookup for the Push's answers at most, up or down (CHAL1 S1: the spine is asked fresh when up).
+    expect(up.asked).toBeLessThanOrEqual(1);
+    expect(down.asked).toBeLessThanOrEqual(1);
+  }, 240_000);
+});
+
+describe('CHAL1 S1: the spine up, an answer uses its fresh head, not only the known one', () => {
+  it('a -> R1 recorded, the spine then merges R1 into R2 and the member\'s copy is under R2: TAKE adds no duplicate copy', async () => {
     const u = await SyncCaller.enrol(h);
     const a = fresh();
-    const real = fresh();
     const hit = fresh();
     known.set(hit, headFor(hit));
-    known.set(real, headFor(real));
-    ok(await u.importMfcExport({ csvText: mfcCsv([row(a, { score: '7/10' }), row(real, { score: '7/10' }), row(hit)]), exportDate: '2026-12-01' }));
+    ok(await u.importMfcExport({ csvText: mfcCsv([row(a, { score: '7/10' }), row(hit)]), exportDate: '2026-12-01' }));
     const { cursor } = await drain(u);
-    ok(await u.push({ clientId: randomUUID(), events: [edit(u, `uf/${ph('mfc', a)}/score`, { score: 9 }, cursor), edit(u, `uf/${headFor(real)}/score`, { score: 9 }, cursor)] }));
+    ok(await u.push({ clientId: randomUUID(), events: [edit(u, `uf/${ph('mfc', a)}/score`, { score: 9 }, cursor)] }));
     await sleep(1_100);
-    const second = ok(await u.importMfcExport({ csvText: mfcCsv([row(a, { score: '8/10' }), row(real, { score: '8/10' }), row(hit)]), exportDate: '2026-12-02' }));
-    const items = second.review.flatMap((g) => g.items);
-    const onPh = items.find((i) => i.headId === ph('mfc', a))!;
-    const onReal = items.find((i) => i.headId === headFor(real))!;
-    expect([onPh, onReal].every((i) => i !== undefined)).toBe(true);
+    const second = ok(await u.importMfcExport({ csvText: mfcCsv([row(a, { score: '8/10' }), row(hit)]), exportDate: '2026-12-02' }));
+    const onPh = second.review.flatMap((g) => g.items).find((i) => i.headId === ph('mfc', a))!;
+    // a -> R1 recorded by GetProducts; then the spine merges R1 into R2, and the member's copy is under R2.
     known.set(a, headFor(a));
-    const { cursor: c2, events } = await drain(u);
-    const head = events.length;
-    const runs = async () => (await db.admin.query<{ n: string }>('SELECT count(*) AS n FROM import_figure_item WHERE user_id = $1', [u.userId])).rows[0]!.n;
-    const pending = await runs();
-
-    spineDown = true;
+    ok(await u.getProducts({ refs: [{ ref: { case: 'headId', value: ph('mfc', a) } }] }));
+    const R2 = headFor(`${a}-merged`);
+    known.set(a, R2);
+    const { cursor: c1, events: seen } = await drain(u);
+    const mfcCopy = [...fold(seen).values()].find((e) => /^occ\/[^/]+\/head$/.test(e.facetKey) && payloadOf<{ head_id: string }>(e)?.head_id === ph('mfc', a))!;
+    const gone = mfcCopy.facetKey.split('/')[1]!;
+    const del = (facetKey: string) => ({ ...edit(u, facetKey, {}, c1), op: SyncOp.DELETE, payload: '' });
+    const occ = randomUUID();
+    ok(
+      await u.push({
+        clientId: randomUUID(),
+        events: [del(`occ/${gone}/head`), del(`occ/${gone}/status`), edit(u, `occ/${occ}/head`, { head_id: R2 }, c1), edit(u, `occ/${occ}/status`, { status: 'owned' }, c1)],
+      }),
+    );
+    const { cursor: c2 } = await drain(u);
     const calls = spineCalls;
-    let refused;
-    let onRealAnswer;
-    try {
-      refused = await u.push({ clientId: randomUUID(), events: [edit(u, `res/mfc/${onPh.headId}`, { item: 'figure', rev: onPh.rev, choice: 'keep' }, c2)] });
-      const before = spineCalls;
-      onRealAnswer = await u.push({ clientId: randomUUID(), events: [edit(u, `res/mfc/${onReal.headId}`, { item: 'figure', rev: onReal.rev, choice: 'keep' }, c2)] });
-      expect(spineCalls, 'no spine call for an item with no placeholder').toBe(before);
-    } finally {
-      spineDown = false;
-    }
-    expect(spineCalls).toBeGreaterThan(calls);
-    expect(refused.ok).toBe(false);
-    expect(refused.ok ? '' : refused.code).toBe('unavailable');
-    expect(ok(onRealAnswer).results.map((r) => PushOutcome[r.outcome])).toEqual(['APPLIED']);
-    // Nothing of the refused answer was written: only the other answer's events are new, its item gone.
-    const after = await drain(u);
-    expect(after.events.slice(head).some((e) => e.facetKey.includes(ph('mfc', a)))).toBe(false);
-    expect(Number(await runs())).toBe(Number(pending) - 1);
-    // Retryable: the same answer, the spine back.
-    const retried = ok(await u.push({ clientId: randomUUID(), events: [edit(u, `res/mfc/${onPh.headId}`, { item: 'figure', rev: onPh.rev, choice: 'keep' }, after.cursor)] }));
-    expect(retried.results.map((r) => PushOutcome[r.outcome])).toEqual(['APPLIED']);
+    const res = ok(await u.push({ clientId: randomUUID(), events: [edit(u, `res/mfc/${onPh.headId}`, { item: 'figure', rev: onPh.rev, choice: 'take' }, c2)] }));
+    expect(spineCalls - calls).toBe(1);
+    expect(res.results.map((r) => PushOutcome[r.outcome])).toEqual(['APPLIED']);
+    const all = fold((await drain(u)).events);
+    expect(shown(all, [R2, headFor(a), ph('mfc', a)])).toMatchObject({ owned: 1 });
   }, 240_000);
 });

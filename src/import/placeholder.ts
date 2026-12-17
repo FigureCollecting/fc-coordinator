@@ -25,7 +25,13 @@ import type { ExportRow } from './rows.js';
 import type { Write } from './writes.js';
 
 const TAG = 'fc1d0001';
-const HEAD = /^fc1d0001-([0-9a-f]{4})-8([0-9a-f]{3})-8([0-9a-f]{3})-00000000([0-9a-f]{4})$/;
+/**
+ * The placeholder FORMAT: every head of this shape is placeholder space, a real head never. 0013's CHECK
+ * on mfc_known.head_id is this same pattern (test/import/known-ids.test.ts holds them equal). A spine
+ * product id is a v4 uuid ('4' where this has '8'), so no real head can match it.
+ */
+export const PH_FORMAT = /^fc1d0001-([0-9a-f]{4})-8([0-9a-f]{3})-8([0-9a-f]{3})-00000000([0-9a-f]{4})$/;
+const HEAD = PH_FORMAT;
 
 /** The placeholder head of MFC item `id`; throws for an id off DEMAND_ID_SHAPE. */
 export function ph(site: 'mfc', id: string): string {

@@ -152,8 +152,12 @@ import {
   type SearchProductsResponse,
 } from '@figurecollecting/fc-api-contract';
 import { entitlementHeaderFor as defaultEntitlementHeaderFor } from '../entitlements/index.js';
+import { DEMAND_ID_SHAPE } from '../import/demand.js';
+import { recordKnown } from '../import/known.js';
 import { unph } from '../import/placeholder.js';
+import { errorCause } from '../platform/errorCause.js';
 import type { SpinePage, SpineProductRef } from '../spine/spineReadClient.js';
+import type { SqlClient } from '../sync/store.js';
 import { kCallerSubject } from './identity.js';
 
 /** Refs (or head ids) one call may carry. More is INVALID_ARGUMENT, never truncated. */
@@ -304,7 +308,18 @@ export interface CatalogRoutesDeps {
   viewerContext?: ViewerContext;
   /** Where a versioned call's counts are logged; registerConnect points it at the app's logger. */
   listLog?: ListLog;
+  /**
+   * Where GetProducts records the MFC ids it maps a placeholder to (INV-K, ../import/known.ts).
+   * registerConnect sets the import's pool when it is unset and the import is served; unset with no
+   * import, nothing is recorded (no member can hold a placeholder there).
+   */
+  known?: SqlClient;
+  /** A failed known-ids write, as counts and its cause; registerConnect points it at the app's logger. */
+  knownLog?: KnownLog;
 }
+
+/** One GetProducts whose known-ids write failed: counts and the error's name and code, never an id. */
+export type KnownLog = (fields: Record<string, unknown>, message: string) => void;
 
 /** One versioned GetProductImages call, as counts only: never a head id or a version. */
 export interface ListVersionEvent {
@@ -1071,6 +1086,13 @@ function asTheClientAsked(asked: readonly ProductRef[], sent: readonly SpineProd
   });
 }
 
+/** The MFC id N a client ref names: ph(N) as a head, or (mfc, N) of the dispatch shape; else null. */
+function mfcIdOf(r: ProductRef): string | null {
+  if (r.ref.case === 'headId') return unph(r.ref.value);
+  if (r.ref.case === 'sourceItem' && r.ref.value.site === PLACEHOLDER_SITE && DEMAND_ID_SHAPE.test(r.ref.value.nativeId)) return r.ref.value.nativeId;
+  return null;
+}
+
 function headIds(ids: readonly string[]): string[] {
   boundBatch(ids.length, 'head_ids');
   if (ids.some(blank)) throw invalid('head_ids must not contain a blank id');
@@ -1195,6 +1217,7 @@ const unreadable = (what: string): ConnectError =>
 export function createCatalogRoutes(deps: CatalogRoutesDeps): (router: ConnectRouter) => void {
   const mint = deps.entitlementHeaderFor ?? ((subject: string) => defaultEntitlementHeaderFor(subject));
   const now = deps.now ?? (() => new Date());
+  const knownLog: KnownLog = deps.knownLog ?? (() => {});
 
   const spine = (): SpineCatalog => {
     if (deps.spineRead === null) throw new ConnectError('spine read is not configured', Code.Unavailable);
@@ -1224,7 +1247,38 @@ export function createCatalogRoutes(deps: CatalogRoutesDeps): (router: ConnectRo
     const read = readProductsPayload(upstream.productsJson);
     if (read === null) throw unreadable('products');
     asTheClientAsked(request.refs, refs, read);
+    await recordKnownOrWithhold(request.refs, read, ctx.values.get(kCallerSubject));
     return create(GetProductsResponseSchema, { ...read, nextPageToken: upstream.nextPageToken });
+  };
+
+  /**
+   * INV-K (migrations/0013_mfc_known.sql): before a card R answers a ph(N) ref, N -> R is recorded
+   * for the caller's own placeholder row bases (src/import/known.ts), in one statement that commits
+   * before the answer; an exact-match (mfc, N) ref is recorded the same way. No such ref on a card:
+   * no query. The write failing: each ph(N) ref is answered unresolved, so no device holds R for
+   * ph(N) unrecorded; the line says how many, never which.
+   */
+  const recordKnownOrWithhold = async (asked: readonly ProductRef[], read: { products: ProductCard[]; unresolved: ProductRef[] }, userId: string | null): Promise<void> => {
+    if (deps.known === undefined || userId === null) return;
+    const pairs: [string, string][] = [];
+    const phHeads = new Set<string>();
+    for (const card of read.products) {
+      for (const r of card.requestedAs) {
+        const id = mfcIdOf(r);
+        if (id === null) continue;
+        pairs.push([id, card.headId]);
+        if (r.ref.case === 'headId') phHeads.add(r.ref.value);
+      }
+    }
+    if (pairs.length === 0) return;
+    try {
+      await recordKnown(deps.known, userId, pairs);
+    } catch (err) {
+      knownLog({ event: 'catalog.known.failed', refs: pairs.length, withheld: phHeads.size, ...errorCause(err) }, 'known ids not recorded: placeholder refs answered unresolved');
+      const withheld = (r: ProductRef): boolean => r.ref.case === 'headId' && phHeads.has(r.ref.value);
+      read.products = read.products.filter((card) => (card.requestedAs = card.requestedAs.filter((r) => !withheld(r))).length > 0);
+      read.unresolved.push(...asked.filter(withheld).map(copyRef));
+    }
   };
 
   const restrictionSource = deps.restrictions ?? NO_DISPLAY_RESTRICTIONS;

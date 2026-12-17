@@ -142,6 +142,8 @@ describe('A2: 0012 on a database holding 0011 data', () => {
   beforeAll(async () => {
     expect((await exec(['psql', '-U', 'postgres', '-d', 'postgres', '-v', 'ON_ERROR_STOP=1', '-c', `CREATE DATABASE ${DB11} OWNER fc_coordinator_migrator`])).exitCode).toBe(0);
     expect((await exec(['sh', '-c', 'mkdir -p /tmp/m11 && cp /repo/migrations/000*.sql /repo/migrations/0010_*.sql /repo/migrations/0011_*.sql /tmp/m11/'])).exitCode).toBe(0);
+    // The 0012 rollout as it ran: the files up to 0012 (later files have their own tests).
+    expect((await exec(['sh', '-c', 'mkdir -p /tmp/m12 && cp /tmp/m11/*.sql /repo/migrations/0012_*.sql /tmp/m12/'])).exitCode).toBe(0);
     const at11 = await migrate('/tmp/m11');
     expect(at11.exitCode, at11.output).toBe(0);
     expect(at11.output).toContain('applied=12 skipped=0');
@@ -172,7 +174,7 @@ describe('A2: 0012 on a database holding 0011 data', () => {
       await holder.query('BEGIN');
       await holder.query('LOCK TABLE import_demand_quota IN ROW EXCLUSIVE MODE');
       const t0 = Date.now();
-      const blocked = await migrate('/repo/migrations');
+      const blocked = await migrate('/tmp/m12');
       expect(blocked.exitCode).not.toBe(0);
       expect(blocked.output).toMatch(/lock timeout/);
       expect(Date.now() - t0).toBeLessThan(30_000);
@@ -185,7 +187,7 @@ describe('A2: 0012 on a database holding 0011 data', () => {
 
     const relfiles = "SELECT relname || ' ' || relfilenode FROM pg_class WHERE relname IN ('mfc_demand', 'import_demand_quota') ORDER BY relname";
     const before = (await asSuper(relfiles)).stdout;
-    const run = await migrate('/repo/migrations');
+    const run = await migrate('/tmp/m12');
     expect(run.exitCode, run.output).toBe(0);
     // The Job line the rollout expects.
     expect(run.output).toContain('applied=1 skipped=12');

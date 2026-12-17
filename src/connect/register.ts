@@ -147,7 +147,7 @@ export function registerConnect(app: FastifyInstance, options: ConnectOptions): 
   const compareRoutes = createCompareRoutes(options);
   // The import's answers ride Push with the import's own key: one key mints and finds every copy. The
   // import's spine client tells an answer what a placeholder's id resolves to now.
-  const imports = options.import === undefined ? undefined : createImportHooks(options.import.occIdKey, options.import.spineRead, options.import.now);
+  const imports = options.import === undefined ? undefined : createImportHooks(options.import.occIdKey, options.import.spineRead, options.import.now, (level, fields, message) => app.log[level](fields, message));
   // Each Push's sync.push line goes to the app's logger, with the trace of the request it answered.
   const syncRoutes =
     options.sync === undefined
@@ -166,6 +166,10 @@ export function registerConnect(app: FastifyInstance, options: ConnectOptions): 
           displayLog: (level, event, message) => app.log[level](event, message),
           // A versioned GetProductImages call's counts (LIST VERSIONS): never a head id or a version.
           listLog: (event, message) => app.log.info(event, message),
+          // A failed known-ids write: counts and cause only (../import/known.ts).
+          knownLog: (fields, message) => app.log.warn(fields, message),
+          // Where the import serves placeholders, GetProducts records what it maps them to (INV-K).
+          ...(options.import !== undefined ? { known: options.import.db } : {}),
           ...options.catalog,
         });
   // An import's unexpected failure is logged by its cause on the app's logger (COORD-500-CAUSE).
