@@ -9,9 +9,9 @@
 // on a phone cannot be revoked, and the spine's display record carries EVERY
 // winning claim for the product — including keys that name a store's original
 // image (imageUrl, images.url, ...) and keys nobody has registered at all. A
-// card therefore carries exactly the fields in CARD_TEXT_ALLOWLIST and the
-// GTIN-14s, and nothing else can reach it: there is no generic attribute bag to
-// leak through.
+// card therefore carries exactly the fields toProductCard names (its texts from
+// CARD_TEXT_ALLOWLIST, its price from priceHeadline.ts), and nothing else can
+// reach it: there is no generic attribute bag to leak through.
 //
 // WHAT IT SHARES WITH COMPARE: the edge authenticates upstream of here; the
 // entitlement assertion is minted SERVER-SIDE for the caller on every spine
@@ -159,6 +159,7 @@ import { errorCause } from '../platform/errorCause.js';
 import type { SpinePage, SpineProductRef } from '../spine/spineReadClient.js';
 import type { SqlClient } from '../sync/store.js';
 import { kCallerSubject } from './identity.js';
+import { priceHeadlineOf } from './priceHeadline.js';
 
 /** Refs (or head ids) one call may carry. More is INVALID_ARGUMENT, never truncated. */
 export const MAX_CATALOG_REFS = 200;
@@ -598,6 +599,7 @@ export function toProductCard(record: unknown): ProductCard | null {
     depthMm: millimetres(display['depthMm']),
     category: text('category'),
     kind: kindOf(display['kind']),
+    priceHeadline: priceHeadlineOf(display['priceHeadline']),
     // The spine's display record carries no derivative; GetProductImages does.
     derivativeIds: [],
   });

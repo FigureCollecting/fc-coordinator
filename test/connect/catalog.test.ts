@@ -25,7 +25,7 @@ import type { AddressInfo } from 'node:net';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Code, ConnectError, createClient, type Client } from '@connectrpc/connect';
 import { createConnectTransport } from '@connectrpc/connect-node';
-import { create, toJsonString } from '@bufbuild/protobuf';
+import { create, toJson, toJsonString } from '@bufbuild/protobuf';
 import { BinaryReader, BinaryWriter, WireType } from '@bufbuild/protobuf/wire';
 import {
   GetProductImagesResponseSchema as WireImagesResponseSchema,
@@ -87,6 +87,8 @@ interface HarnessOptions extends Omit<FakeSpineReadOptions, 'keys'> {
   noSpine?: boolean;
   /** Identity the resolver hands the handler; `null` = no authenticated caller. */
   subject?: string | null;
+  /** Collects every log line, at every level; unset = silent. */
+  logs?: string[];
 }
 
 let harness: Harness | null = null;
@@ -111,13 +113,13 @@ async function start(options: HarnessOptions = {}): Promise<Harness> {
   process.env['OPENFGA_STORE_ID'] = '01KXA5NRJYR0GYKX4NWQ2ANDZS';
   process.env['OPENFGA_API_TOKEN'] = 'test-preshared-key-never-logged';
 
-  const { allow: _allow, mediaBaseUrl, noSpine, subject, ...spineOptions } = options;
+  const { allow: _allow, mediaBaseUrl, noSpine, subject, logs, ...spineOptions } = options;
   const spine = await startFakeSpineRead({ keys: kp.keys, ...spineOptions });
   const spineRead = noSpine === true ? null : new SpineReadClient(spine.baseUrl);
 
   const app = buildApp({
     db: stubDb,
-    logLevel: 'silent',
+    ...(logs === undefined ? { logLevel: 'silent' } : { logLevel: 'trace', logSink: (line: string) => void logs.push(line) }),
     compare: {
       spineRead,
       resolveIdentity: () => (subject === null ? null : { sub: subject ?? SUB }),
@@ -181,6 +183,52 @@ const codeOf = async (p: Promise<unknown>): Promise<Code | 'OK'> => {
 const gtinRef = (value: string = GTIN) => ({ ref: { case: 'gtin14' as const, value } });
 const headRef = (value: string) => ({ ref: { case: 'headId' as const, value } });
 const productsJson = (body: Record<string, unknown>): string => JSON.stringify(body);
+
+// ===========================================================================
+// The price headline, over the wire on both calls that answer cards.
+// ===========================================================================
+describe('the price headline reaches the client, and no log line', () => {
+  const range = {
+    fromAmount: '7654321', fromCurrency: 'JPY', fromStore: 'amiami',
+    toAmount: '51234.56', toCurrency: 'USD', toStore: 'solaris',
+    approxUsdFrom: '51028.81', approxUsdTo: '51234.56',
+    fxMonth: '2026-09', asOf: '2026-10-06T09:00:00.000000Z', freshUntil: '2026-10-09T09:00:00.000000Z', storeCount: 3,
+  };
+  const priced = (id: string, priceHeadline: unknown): Record<string, unknown> => {
+    const record = cannedProductRecord([{ gtin14: GTIN }], true);
+    Object.assign(record['display'] as Record<string, unknown>, { priceHeadline });
+    return { ...record, productId: id };
+  };
+  // A whole one with a key the contract does not have, a malformed one, and none.
+  const records = [
+    priced('00000000-0000-4000-8000-000000000001', { ...range, listingUrl: 'SHOULD-NEVER-SHIP' }),
+    priced('00000000-0000-4000-8000-000000000002', { ...range, fromAmount: '-7654321' }),
+    priced('00000000-0000-4000-8000-000000000003', undefined),
+  ];
+  const body = JSON.stringify({ products: records, unresolved: [], coverage: {} });
+
+  it.each([
+    ['GetProducts', async (h: Harness) => (await h.catalog.getProducts({ refs: [gtinRef()] })).products],
+    ['SearchProducts', async (h: Harness) => (await h.catalog.searchProducts({ query: 'miku' })).products],
+  ])('%s', async (_name, call) => {
+    const logs: string[] = [];
+    harness = await start({
+      logs,
+      respondProducts: () => create(WireProductsResponseSchema, { productsJson: body }),
+      respondSearch: () => create(WireSearchResponseSchema, { productsJson: body }),
+    });
+
+    const cards = (await call(harness)).map((card) => toJson(ProductCardSchema, card) as Record<string, unknown>);
+
+    expect(cards.map((card) => card['priceHeadline'])).toEqual([range, undefined, undefined]);
+    for (const card of cards) expect(card['title']).toMatchObject({ value: 'Hatsune Miku Symphony 2025 Ver.' });
+    expect(JSON.stringify(cards)).not.toContain('SHOULD-NEVER-SHIP');
+
+    const written = [logs, ...[console.log, console.warn, console.error].map((f) => vi.mocked(f).mock.calls)].map((x) => JSON.stringify(x)).join('\n');
+    expect(logs.length).toBeGreaterThan(0);
+    for (const secret of ['7654321', '51234.56', '51028.81', 'Hatsune Miku']) expect(written).not.toContain(secret);
+  });
+});
 
 // ===========================================================================
 // (a) THE WIRE — gRPC over h2c for every spine call, Compare included.
