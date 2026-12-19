@@ -9,9 +9,9 @@
 // on a phone cannot be revoked, and the spine's display record carries EVERY
 // winning claim for the product — including keys that name a store's original
 // image (imageUrl, images.url, ...) and keys nobody has registered at all. A
-// card therefore carries exactly the fields in CARD_TEXT_ALLOWLIST and the
-// GTIN-14s, and nothing else can reach it: there is no generic attribute bag to
-// leak through.
+// card therefore carries exactly the fields toProductCard names (its texts from
+// CARD_TEXT_ALLOWLIST, its price from priceHeadline.ts), and nothing else can
+// reach it: there is no generic attribute bag to leak through.
 //
 // WHAT IT SHARES WITH COMPARE: the edge authenticates upstream of here; the
 // entitlement assertion is minted SERVER-SIDE for the caller on every spine
@@ -159,6 +159,7 @@ import { errorCause } from '../platform/errorCause.js';
 import type { SpinePage, SpineProductRef } from '../spine/spineReadClient.js';
 import type { SqlClient } from '../sync/store.js';
 import { kCallerSubject } from './identity.js';
+import { priceHeadlineOf, type HeadlineFault, type OnHeadlineDropped } from './priceHeadline.js';
 
 /** Refs (or head ids) one call may carry. More is INVALID_ARGUMENT, never truncated. */
 export const MAX_CATALOG_REFS = 200;
@@ -316,10 +317,22 @@ export interface CatalogRoutesDeps {
   known?: SqlClient;
   /** A failed known-ids write, as counts and its cause; registerConnect points it at the app's logger. */
   knownLog?: KnownLog;
+  /** A page that lost price headlines to a broken rule; registerConnect points it at the app's logger. */
+  headlineLog?: HeadlineLog;
 }
 
 /** One GetProducts whose known-ids write failed: counts and the error's name and code, never an id. */
 export type KnownLog = (fields: Record<string, unknown>, message: string) => void;
+
+/** One page with malformed price headlines: counts and a field name, never a value, a store or an id. */
+export interface HeadlineDropEvent {
+  event: 'catalog.headline.dropped';
+  dropped: number;
+  carried: number;
+  /** The first field that failed on the first headline dropped; others may have failed on another. */
+  reason: HeadlineFault;
+}
+export type HeadlineLog = (event: HeadlineDropEvent, message: string) => void;
 
 /** One versioned GetProductImages call, as counts only: never a head id or a version. */
 export interface ListVersionEvent {
@@ -566,7 +579,7 @@ const kindOf = (raw: unknown): ProductKind | undefined =>
  * when the record names no product: a card without a head cannot be keyed,
  * and dropping it silently would make the client's row count lie.
  */
-export function toProductCard(record: unknown): ProductCard | null {
+export function toProductCard(record: unknown, onHeadlineDropped?: OnHeadlineDropped): ProductCard | null {
   const r = asObject(record);
   const headId = nonEmpty(r?.['productId']);
   if (r === null || headId === null) return null;
@@ -598,20 +611,24 @@ export function toProductCard(record: unknown): ProductCard | null {
     depthMm: millimetres(display['depthMm']),
     category: text('category'),
     kind: kindOf(display['kind']),
+    priceHeadline: priceHeadlineOf(display['priceHeadline'], onHeadlineDropped),
     // The spine's display record carries no derivative; GetProductImages does.
     derivativeIds: [],
   });
 }
 
 /** products_json -> cards + unresolved refs, or null when it cannot be read whole. */
-export function readProductsPayload(json: string): { products: ProductCard[]; unresolved: ProductRef[] } | null {
+export function readProductsPayload(
+  json: string,
+  onHeadlineDropped?: OnHeadlineDropped,
+): { products: ProductCard[]; unresolved: ProductRef[] } | null {
   const payload = parseObject(json);
   const products = payload?.['products'];
   const unresolved = payload?.['unresolved'] ?? [];
   if (!Array.isArray(products) || !Array.isArray(unresolved)) return null;
   const cards: ProductCard[] = [];
   for (const record of products) {
-    const card = toProductCard(record);
+    const card = toProductCard(record, onHeadlineDropped);
     if (card === null) return null;
     cards.push(card);
   }
@@ -624,12 +641,12 @@ export function readProductsPayload(json: string): { products: ProductCard[]; un
  * a GetProducts record does, and names no ref: this request sent none, so a ref
  * the spine echoed would tell the client it asked for something it did not.
  */
-export function readSearchPayload(json: string): ProductCard[] | null {
+export function readSearchPayload(json: string, onHeadlineDropped?: OnHeadlineDropped): ProductCard[] | null {
   const products = parseObject(json)?.['products'];
   if (!Array.isArray(products) || products.length > MAX_SEARCH_PAGE) return null;
   const cards: ProductCard[] = [];
   for (const record of products) {
-    const card = toProductCard(record);
+    const card = toProductCard(record, onHeadlineDropped);
     if (card === null) return null;
     card.requestedAs = [];
     cards.push(card);
@@ -1218,6 +1235,12 @@ export function createCatalogRoutes(deps: CatalogRoutesDeps): (router: ConnectRo
   const mint = deps.entitlementHeaderFor ?? ((subject: string) => defaultEntitlementHeaderFor(subject));
   const now = deps.now ?? (() => new Date());
   const knownLog: KnownLog = deps.knownLog ?? (() => {});
+  const logDroppedHeadlines = (faults: readonly HeadlineFault[], cards: readonly ProductCard[]): void => {
+    const reason = faults[0];
+    if (reason === undefined) return;
+    const carried = cards.filter((card) => card.priceHeadline !== undefined).length;
+    deps.headlineLog?.({ event: 'catalog.headline.dropped', dropped: faults.length, carried, reason }, 'malformed price headlines dropped: their cards are served without a price');
+  };
 
   const spine = (): SpineCatalog => {
     if (deps.spineRead === null) throw new ConnectError('spine read is not configured', Code.Unavailable);
@@ -1244,8 +1267,10 @@ export function createCatalogRoutes(deps: CatalogRoutesDeps): (router: ConnectRo
       throw relay(err);
     }
 
-    const read = readProductsPayload(upstream.productsJson);
+    const faults: HeadlineFault[] = [];
+    const read = readProductsPayload(upstream.productsJson, (fault) => faults.push(fault));
     if (read === null) throw unreadable('products');
+    logDroppedHeadlines(faults, read.products);
     asTheClientAsked(request.refs, refs, read);
     await recordKnownOrWithhold(request.refs, read, ctx.values.get(kCallerSubject));
     return create(GetProductsResponseSchema, { ...read, nextPageToken: upstream.nextPageToken });
@@ -1611,8 +1636,10 @@ export function createCatalogRoutes(deps: CatalogRoutesDeps): (router: ConnectRo
       throw relaySearch(err);
     }
 
-    const products = readSearchPayload(upstream.productsJson);
+    const faults: HeadlineFault[] = [];
+    const products = readSearchPayload(upstream.productsJson, (fault) => faults.push(fault));
     if (products === null) throw unreadable('search');
+    logDroppedHeadlines(faults, products);
     return create(SearchProductsResponseSchema, { products, nextPageToken: upstream.nextPageToken });
   };
 

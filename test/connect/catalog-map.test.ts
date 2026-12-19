@@ -57,17 +57,16 @@ describe('the allowlist itself', () => {
     expect(Object.keys(CARD_TEXT_ALLOWLIST).sort()).toEqual(cardTextFields);
   });
 
-  // Every ProductCard field is either mapped here or named as not mapped yet, so a field a contract
-  // release adds fails this test until someone decides. price_headline (0.10.0) is not mapped yet:
-  // a record that carries a price in every spelling still makes a card without one.
+  // Every ProductCard field is mapped here, so a field a contract release adds fails this test until
+  // someone decides. A price in any spelling or shape but a well-formed display.priceHeadline
+  // (price-headline.test.ts) still makes a card without one.
   const MAPPED = [
     'headId', 'requestedAs', 'title', 'manufacturer', 'series', 'character', 'scale', 'releaseYm', 'gtin14s',
-    'contentLevel', 'heightMm', 'widthMm', 'depthMm', 'category', 'kind', 'derivativeIds',
+    'contentLevel', 'heightMm', 'widthMm', 'depthMm', 'category', 'kind', 'derivativeIds', 'priceHeadline',
   ];
-  const NOT_MAPPED = ['priceHeadline'];
 
-  it('maps exactly the pinned ProductCard fields and leaves price_headline (0.10.0) unmapped', () => {
-    expect(ProductCardSchema.fields.map((f) => f.localName).sort()).toEqual([...MAPPED, ...NOT_MAPPED].sort());
+  it('maps exactly the pinned ProductCard fields, and no price from another key or in another shape', () => {
+    expect(ProductCardSchema.fields.map((f) => f.localName).sort()).toEqual([...MAPPED].sort());
     const price = facet({ kind: 'num', value: '12800' });
     const headline = { low: { amount: '12800', currency: 'JPY' }, high: { amount: '15800', currency: 'JPY' }, freshUntil: '2026-12-31' };
     const priced = record(
