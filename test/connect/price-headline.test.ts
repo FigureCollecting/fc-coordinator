@@ -90,7 +90,7 @@ describe('one malformed field drops the whole headline, and the card is still se
     '１２', '9'.repeat(33), `0.${'0'.repeat(40)}1`, '9'.repeat(100_000),
   ];
   // A list of one good value reads as that value wherever it is coerced to a string.
-  const BAD_CURRENCIES = [...NOT_STRINGS, ['JPY'], ['USD'],'', 'jpy', 'Jpy', 'JP', 'JPYY', '¥', ' JPY', 'JPY ', 'JPY\n', 'JP1', 'J'.repeat(100_000)];
+  const BAD_CURRENCIES = [...NOT_STRINGS, ['JPY'], ['USD'], '','jpy', 'Jpy', 'JP', 'JPYY', '¥', ' JPY', 'JPY ', 'JPY\n', 'JP1', 'J'.repeat(100_000)];
   const BAD_STORES = [...NOT_STRINGS, '', ' ', ' amiami', 'amiami ', 'amiami\n', 'a'.repeat(65), 'a'.repeat(100_000)];
   const BAD_INSTANTS = [
     ...NOT_STRINGS, '', 'soon', '2026-12-01', '2026-12-01T09:00:00Z', '2026-12-01T09:00:00.000000', '2026-12-01 09:00:00.000000Z',
@@ -106,7 +106,7 @@ describe('one malformed field drops the whole headline, and the card is still se
     toCurrency: BAD_CURRENCIES,
     fromStore: BAD_STORES,
     toStore: BAD_STORES,
-    fxMonth: [...NOT_STRINGS, ['2026-11'],'', '2026', '2026-00', '2026-13', '2026-1', '2026-11-01', '2026-11\n', '-026-11', '9'.repeat(100_000)],
+    fxMonth: [...NOT_STRINGS, ['2026-11'], '', 'x2026-11','2026', '2026-00', '2026-13', '2026-1', '2026-11-01', '2026-11\n', '-026-11', '9'.repeat(100_000)],
     asOf: BAD_INSTANTS,
     freshUntil: BAD_INSTANTS,
     storeCount: [undefined, null, 0, -1, 1.5, NaN, Infinity, 4_294_967_296, 1e300, '3', true, [3]],
@@ -127,6 +127,36 @@ describe('one malformed field drops the whole headline, and the card is still se
 
   it.each(TO_FIELDS)('%s alone, without the other to fields', (field) => {
     expect(mapped({ ...FROM, [field]: RANGE[field] })).toBeUndefined();
+  });
+
+  // A choice: the spine leaves unset to fields out, so a null is a fault and never read as "no range".
+  it('drops to fields sent as null rather than reading them as unset', () => {
+    expect(mapped({ ...FROM, toAmount: null, toCurrency: null, toStore: null, approxUsdTo: null })).toBeUndefined();
+    for (const field of TO_FIELDS) expect(mapped({ ...FROM, [field]: null }), field).toBeUndefined();
+  });
+
+  // Beside a January as_of, month 00 is one month old: only the form of the month refuses it.
+  it('drops month 00 where its age alone would pass', () => {
+    const january = { ...FROM, asOf: '2026-01-10T00:00:00.000000Z', freshUntil: '2026-01-12T00:00:00.000000Z' };
+    expect(mapped({ ...january, fxMonth: '2026-01' })).toBeDefined();
+    expect(mapped({ ...january, fxMonth: '2026-00' })).toBeUndefined();
+  });
+
+  it('names the first field that failed, and nothing for a whole or an absent headline', () => {
+    const reasons = (raw: unknown): string[] => {
+      const seen: string[] = [];
+      toProductCard(recordWith(raw), (reason) => seen.push(reason));
+      return seen;
+    };
+    for (const field of Object.keys(BAD)) expect(reasons({ ...RANGE, [field]: '' })).toEqual([field]);
+    expect(reasons({ ...RANGE, storeCount: 0, fromCurrency: 'jpy', toAmount: 'x' })).toEqual(['fromCurrency']);
+    expect(reasons({ ...RANGE, freshUntil: RANGE['asOf'] })).toEqual(['freshUntil']);
+    expect(reasons({ ...RANGE, fxMonth: '2026-01' })).toEqual(['fxMonth']);
+    expect(reasons({ ...RANGE, approxUsdTo: '1' })).toEqual(['approxUsdTo']);
+    expect(reasons({ ...RANGE, toAmount: '1', toCurrency: 'JPY' })).toEqual(['toAmount']);
+    expect(reasons('x')).toEqual(['priceHeadline']);
+    expect(reasons(null)).toEqual(['priceHeadline']);
+    for (const raw of [undefined, FROM, RANGE]) expect(reasons(raw)).toEqual([]);
   });
 
   it('keeps the values at the bounds', () => {
@@ -224,6 +254,12 @@ describe('the dates', () => {
     expect(mapped(at('2026-09', '2026-12'))).toBeUndefined();
     expect(mapped(at('2026-12', '2027-02'))).toBeDefined();
     expect(mapped(at('2026-11', '2027-02'))).toBeUndefined();
+  });
+
+  // Rates are the month's of the write, as_of the oldest read behind the price: later is normal.
+  it.each(['2026-12', '2027-03'])('keeps an fx_month later than as_of: %s', (fxMonth) => {
+    const later = { ...FROM, fxMonth, asOf: '2026-11-20T09:00:00.000000Z', freshUntil: '2026-12-20T09:00:00.000000Z' };
+    expect(json(later)).toEqual(later);
   });
 });
 

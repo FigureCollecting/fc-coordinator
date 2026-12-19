@@ -24,6 +24,10 @@ const AMOUNT = /^(?:0|[1-9]\d*)(?:\.\d+)?$/;
 const CURRENCY = /^[A-Z]{3}$/;
 const MONTH = /^\d{4}-(?:0[1-9]|1[0-2])$/;
 
+/** Why a headline was dropped: the first field that failed, or priceHeadline when it is no object at all. */
+export type HeadlineFault = 'priceHeadline' | Exclude<keyof PriceHeadline, '$typeName' | '$unknown'>;
+export type OnHeadlineDropped = (fault: HeadlineFault) => void;
+
 const isAmount = (v: unknown): v is string =>
   typeof v === 'string' && v.length <= MAX_AMOUNT_CHARS && AMOUNT.test(v) && /[1-9]/.test(v);
 
@@ -31,6 +35,8 @@ const isCurrency = (v: unknown): v is string => typeof v === 'string' && CURRENC
 
 const isStore = (v: unknown): v is string =>
   typeof v === 'string' && v !== '' && v.length <= MAX_STORE_CHARS && v.trim() === v;
+
+const isMonth = (v: unknown): v is string => typeof v === 'string' && MONTH.test(v);
 
 const isInstant = (v: unknown): v is string => {
   if (typeof v !== 'string') return false;
@@ -40,6 +46,9 @@ const isInstant = (v: unknown): v is string => {
     return false;
   }
 };
+
+const isCount = (v: unknown): v is number =>
+  typeof v === 'number' && Number.isInteger(v) && v >= 1 && v <= UINT32_MAX;
 
 /** a > b, for two amounts as isAmount accepts them: digit by digit, so exact at any length. */
 function isAbove(a: string, b: string): boolean {
@@ -53,28 +62,41 @@ function isAbove(a: string, b: string): boolean {
 /** Months since year 0 of a "YYYY-MM..." string. */
 const monthIndex = (s: string): number => Number(s.slice(0, 4)) * 12 + Number(s.slice(5, 7));
 
-export function priceHeadlineOf(raw: unknown): PriceHeadline | undefined {
-  if (typeof raw !== 'object' || raw === null) return undefined;
+/** The headline, whole, or undefined: absent when the spine sent none, dropped (and `onDropped` told why) when it broke a rule. */
+export function priceHeadlineOf(raw: unknown, onDropped?: OnHeadlineDropped): PriceHeadline | undefined {
+  const drop = (fault: HeadlineFault): undefined => {
+    onDropped?.(fault);
+    return undefined;
+  };
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'object' || raw === null) return drop('priceHeadline');
   const {
     fromAmount, fromCurrency, fromStore, toAmount, toCurrency, toStore,
     approxUsdFrom, approxUsdTo, fxMonth, asOf, freshUntil, storeCount,
   } = raw as Record<string, unknown>;
 
-  if (!isAmount(fromAmount) || !isCurrency(fromCurrency) || !isStore(fromStore) || !isAmount(approxUsdFrom)) return undefined;
-  if (typeof fxMonth !== 'string' || !MONTH.test(fxMonth)) return undefined;
+  if (!isAmount(fromAmount)) return drop('fromAmount');
+  if (!isCurrency(fromCurrency)) return drop('fromCurrency');
+  if (!isStore(fromStore)) return drop('fromStore');
+  if (!isAmount(approxUsdFrom)) return drop('approxUsdFrom');
+  if (!isMonth(fxMonth)) return drop('fxMonth');
+  if (!isInstant(asOf)) return drop('asOf');
   // Canonical instants are one fixed-width form, so their text sorts as their time.
-  if (!isInstant(asOf) || !isInstant(freshUntil) || freshUntil <= asOf) return undefined;
-  if (monthIndex(asOf) - monthIndex(fxMonth) > MAX_FX_AGE_MONTHS) return undefined;
-  if (typeof storeCount !== 'number' || !Number.isInteger(storeCount) || storeCount < 1 || storeCount > UINT32_MAX) return undefined;
+  if (!isInstant(freshUntil) || freshUntil <= asOf) return drop('freshUntil');
+  if (monthIndex(asOf) - monthIndex(fxMonth) > MAX_FX_AGE_MONTHS) return drop('fxMonth');
+  if (!isCount(storeCount)) return drop('storeCount');
   const from = { fromAmount, fromCurrency, fromStore, approxUsdFrom, fxMonth, asOf, freshUntil, storeCount };
 
+  // Unset is left out by the spine; a null is a value that broke its rule.
   if (toAmount === undefined && toCurrency === undefined && toStore === undefined && approxUsdTo === undefined) {
     return create(PriceHeadlineSchema, from);
   }
-  if (!isAmount(toAmount) || !isCurrency(toCurrency) || !isStore(toStore) || !isAmount(approxUsdTo)) return undefined;
-  if (!isAbove(approxUsdTo, approxUsdFrom)) return undefined;
+  if (!isAmount(toAmount)) return drop('toAmount');
+  if (!isCurrency(toCurrency)) return drop('toCurrency');
+  if (!isStore(toStore)) return drop('toStore');
+  if (!isAmount(approxUsdTo) || !isAbove(approxUsdTo, approxUsdFrom)) return drop('approxUsdTo');
   // The two ends may be in different currencies (to_currency); in one currency they convert at one
   // rate, so a high that is not above the low contradicts the dollar values.
-  if (toCurrency === fromCurrency && !isAbove(toAmount, fromAmount)) return undefined;
+  if (toCurrency === fromCurrency && !isAbove(toAmount, fromAmount)) return drop('toAmount');
   return create(PriceHeadlineSchema, { ...from, toAmount, toCurrency, toStore, approxUsdTo });
 }

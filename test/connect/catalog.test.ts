@@ -228,6 +228,39 @@ describe('the price headline reaches the client, and no log line', () => {
     expect(logs.length).toBeGreaterThan(0);
     for (const secret of ['7654321', '51234.56', '51028.81', 'Hatsune Miku']) expect(written).not.toContain(secret);
   });
+
+  const good = (n: number): Record<string, unknown>[] => Array.from({ length: n }, () => priced(CANNED_HEAD_ID, range));
+  const noZone = { ...range, asOf: '2026-10-06T09:00:00.000000' };
+  const badStore = { ...range, fromStore: ' amiami' };
+
+  it.each([
+    ['GetProducts', 'none dropped', good(200), null],
+    ['GetProducts', 'none carried or dropped', [priced(CANNED_HEAD_ID, undefined)], null],
+    ['GetProducts', 'one of 200', [...good(120), priced(CANNED_HEAD_ID, noZone), ...good(79)], { dropped: 1, carried: 199, reason: 'asOf' }],
+    ['GetProducts', 'all 200', Array.from({ length: 200 }, () => priced(CANNED_HEAD_ID, noZone)), { dropped: 200, carried: 0, reason: 'asOf' }],
+    ['GetProducts', 'two reasons, the first is named', [priced(CANNED_HEAD_ID, badStore), priced(CANNED_HEAD_ID, noZone)], { dropped: 2, carried: 0, reason: 'fromStore' }],
+    ['SearchProducts', 'none dropped', good(50), null],
+    ['SearchProducts', 'one of 50', [...good(49), priced(CANNED_HEAD_ID, noZone)], { dropped: 1, carried: 49, reason: 'asOf' }],
+  ])('%s says on one line what a page dropped: %s', async (name, _label, products, expected) => {
+    const logs: string[] = [];
+    const productsJson = JSON.stringify({ products, unresolved: [], coverage: {} });
+    harness = await start({
+      logs,
+      respondProducts: () => create(WireProductsResponseSchema, { productsJson }),
+      respondSearch: () => create(WireSearchResponseSchema, { productsJson }),
+    });
+    const res = name === 'GetProducts' ? await harness.catalog.getProducts({ refs: [gtinRef()] }) : await harness.catalog.searchProducts({ query: 'miku' });
+    expect(res.products).toHaveLength(products.length);
+
+    const lines = logs.filter((line) => line.includes('headline'));
+    expect(lines).toHaveLength(expected === null ? 0 : 1);
+    if (expected === null) return;
+    const line = JSON.parse(lines[0]!) as Record<string, unknown>;
+    expect(line).toMatchObject({ level: 'warn', event: 'catalog.headline.dropped', ...expected });
+    for (const value of ['7654321', '51234.56', '51028.81', 'JPY', 'USD', 'amiami', 'solaris', '2026-09', '2026-10-0', 'Hatsune Miku', CANNED_HEAD_ID]) {
+      expect(lines[0]).not.toContain(value);
+    }
+  });
 });
 
 // ===========================================================================

@@ -168,6 +168,8 @@ export function registerConnect(app: FastifyInstance, options: ConnectOptions): 
           listLog: (event, message) => app.log.info(event, message),
           // A failed known-ids write: counts and cause only (../import/known.ts).
           knownLog: (fields, message) => app.log.warn(fields, message),
+          // A page's malformed price headlines: counts and a field name only (./priceHeadline.ts).
+          headlineLog: (event, message) => app.log.warn(event, message),
           // Where the import serves placeholders, GetProducts records what it maps them to (INV-K).
           ...(options.import !== undefined ? { known: options.import.db } : {}),
           ...options.catalog,
