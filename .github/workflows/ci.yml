@@ -58,9 +58,11 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v7
         with:
-          # 24 matches the fc-shared BOM engines (>=24.15.0) AND the runtime in
-          # the Dockerfile, so CI tests the version production runs.
-          node-version: '24'
+          # The exact runtime in the Dockerfile (within the fc-shared BOM engines,
+          # >=24.15.0), so CI tests the version production runs. A bare '24'
+          # took whatever the runner cache held (24.22.3 while the image moved
+          # on), so this is pinned EXACTLY and bumped with the Dockerfile.
+          node-version: '24.24.0'
           cache: 'npm'
 
       - name: Install dependencies

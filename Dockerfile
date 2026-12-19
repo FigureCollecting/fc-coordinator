@@ -5,28 +5,30 @@
 # Base image is node:24-slim (Debian bookworm) rather than fc-aggregation's
 # node:26-alpine: the fc-shared BOM pins the runtime at Node >= 24.15.0 and this
 # service is built and CI-tested on 24, so the image runs the version the tests
-# ran on. Pinned EXACTLY — a floating tag silently changes the runtime.
+# ran on. Pinned EXACTLY, tag AND index digest: a floating tag silently changes
+# the runtime, and the digest fixes the Debian layer the security upgrade starts
+# from. Bump both together.
 
 # ============================================================================
 # Base Stage
 # ============================================================================
-FROM node:24.22.3-slim AS base
+FROM node:24.24.0-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202 AS base
 
 # Cache-bust ARG to invalidate layers when security patches are needed.
-ARG CACHE_BUST=2026-11-22-node24.22.3-npm11.19.1
+ARG CACHE_BUST=2026-12-19-node24.24.0-npm11.21.3
 
 WORKDIR /app
 
 # Debian security patches + dumb-init (PID 1).
-# Pin npm EXACTLY at 11.19.1: it bundles tar 7.5.22 (GHSA-r292-9mhp-454m fixed
-# >= 7.5.21), while node 24.21.0's own bundled npm 11.19.0 ships vulnerable
-# tar <= 7.5.20. A floating `npm@11` can resolve to a lagging version and
-# silently revert the fix — pin exactly (fc-aggregation precedent).
+# Pin npm EXACTLY at 11.21.3, the npm node 24.24.0 bundles: the pin was added so
+# a floating `npm@11` can never resolve to a lagging version and revert a fix
+# (tar GHSA-r292-9mhp-454m, fixed >= 7.5.21; fc-aggregation precedent). Keep it
+# at or above the bundled npm, never below it.
 RUN apt-get update && \
     apt-get upgrade -y && \
     apt-get install -y --no-install-recommends dumb-init && \
     rm -rf /var/lib/apt/lists/* && \
-    npm install -g npm@11.19.1 && \
+    npm install -g npm@11.21.3 && \
     npm cache clean --force
 
 # .npmrc maps @figurecollecting to GitHub Packages; it carries only a
@@ -57,9 +59,9 @@ RUN npm run build
 # ============================================================================
 # Production Stage — minimal runtime
 # ============================================================================
-FROM node:24.22.3-slim AS production
+FROM node:24.24.0-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202 AS production
 
-ARG CACHE_BUST=2026-11-22-node24.22.3-npm11.19.1
+ARG CACHE_BUST=2026-12-19-node24.24.0-npm11.21.3
 ARG GITHUB_ORG=FigureCollecting
 ARG GITHUB_REPO=fc-coordinator
 
@@ -74,7 +76,7 @@ RUN apt-get update && \
     apt-get upgrade -y && \
     apt-get install -y --no-install-recommends dumb-init && \
     rm -rf /var/lib/apt/lists/* && \
-    npm install -g npm@11.19.1 && \
+    npm install -g npm@11.21.3 && \
     npm cache clean --force && \
     groupadd -g 1001 nodejs && \
     useradd -u 1001 -g nodejs -M -s /usr/sbin/nologin fccoord
