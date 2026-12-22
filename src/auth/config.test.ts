@@ -56,6 +56,8 @@ describe('resolveAuthConfig', () => {
       ['two issuers with no comma', `${OLD} ${NEW}`, /whitespace/],
       ['plain http, alone', 'http://auth.example.com/', /https/],
       ['plain http, second', `${OLD},http://login.example.com/`, /https/],
+      ['plain http to another 127 address', 'http://127.0.0.2/', /https/],
+      ['plain http to a name under localhost', 'http://a.localhost/', /https/],
       ['another scheme on loopback', 'ftp://localhost/', /https/],
       ['a value that is not a URL', `${OLD},fc-coordinator`, /absolute URL/],
       ['three issuers', `${OLD},${NEW},https://third.example.com/`, /at most 2/],

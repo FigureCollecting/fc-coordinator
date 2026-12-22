@@ -117,6 +117,8 @@ describe('createAccessTokenVerifier', () => {
       ['another application on an accepted host', 'https://auth.mindsignals1.com/application/o/openfga/'],
       ['an accepted issuer with a suffix', `${NEW}x`],
       ['an accepted issuer cut short', NEW.slice(0, -1)],
+      ['an accepted issuer with its default port', NEW.replace('.com/', '.com:443/')],
+      ['an accepted issuer with an upper-case host', NEW.replace('login.figurecollecting.com', 'LOGIN.FIGURECOLLECTING.COM')],
       ['the raw configured list', `${OLD},${NEW}`],
       ['an empty issuer', ''],
     ])('refuses %s with wrong_issuer', async (_label, iss) => {

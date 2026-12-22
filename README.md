@@ -383,6 +383,12 @@ answers 401 to every member. Before rolling back to such a version, set
 `OIDC_ISSUER` back to a single issuer. `OIDC_JWKS_URI` stays one URL: both
 issuers are the same Authentik provider and share its keys.
 
+**Going back to one issuer refuses every token of the other host.** Members
+whose app still uses that host are signed out. To undo the move, point the app
+back to the old host first, and keep both issuers until no installed app version
+uses the new one. Someone whose only passkey was made on the new host cannot
+sign in on the old one.
+
 The `jti` replay window's TTL is **derived**, not configured: it is always
 `DPOP_PROOF_MAX_AGE_SECONDS + DPOP_CLOCK_SKEW_SECONDS`. Letting an operator set
 it independently invites a configuration where an evicted `jti` still names a
