@@ -105,7 +105,7 @@ async function harness(
     devices: store.store,
     verifyAccessToken: createAccessTokenVerifier({
       jwks: issuer.jwks,
-      issuer: issuer.issuer,
+      issuer: config.issuers,
       audience: issuer.audience,
       algorithms: config.oidcAlgorithms,
     }),
@@ -358,6 +358,30 @@ describe('access token handling', () => {
     const res = await call(h, { token: other, key, nonce: h.runtime.nonce.mint() });
     expect(res.statusCode).toBe(401);
     expect(res.headers['www-authenticate']).toContain('error="invalid_token"');
+  });
+
+  it('with two issuers, one enrolled device works with a token of either, and DPoP still binds both', async () => {
+    const second = 'https://login.test.invalid/application/o/fc-coordinator/';
+    const issuer = await makeIssuer();
+    const two = await harness({ issuer, env: { OIDC_ISSUER: `${issuer.issuer},${second}` } });
+    const stranger = await makeDeviceKey();
+    // Enrolled under the first issuer; the second one's token needs no new enrolment.
+    await enrol(two, key, await issuer.mint({ sub: USER }));
+
+    for (const iss of [issuer.issuer, second]) {
+      const accessToken = await issuer.mint({ sub: USER }, { issuer: iss });
+      const ok = await call(two, { token: accessToken, key, nonce: two.runtime.nonce.mint() });
+      expect(ok.statusCode, iss).toBe(200);
+      const unbound = await call(two, { token: accessToken, key: stranger, nonce: two.runtime.nonce.mint() });
+      expect(unbound.statusCode, iss).toBe(401);
+      const noNonce = await call(two, { token: accessToken, key });
+      expect(noNonce.headers['www-authenticate'], iss).toContain('error="use_dpop_nonce"');
+    }
+
+    const third = await issuer.mint({ sub: USER }, { issuer: 'https://third.test.invalid/' });
+    const refused = await call(two, { token: third, key, nonce: two.runtime.nonce.mint() });
+    expect(refused.statusCode).toBe(401);
+    expect(refused.headers['www-authenticate']).toContain('error="invalid_token"');
   });
 
   it('rejects a token whose subject is not an Authentik uuid', async () => {

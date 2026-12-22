@@ -364,7 +364,7 @@ way that only shows up as an accepted token that should have been refused.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `OIDC_ISSUER` | **required** | Authentik issuer, pinned on every access token |
+| `OIDC_ISSUER` | **required** | the exact Authentik issuer every access token must carry; or two, separated by a comma with no spaces, while the sign-in host is moving. Each must be `https` unless it is loopback. An empty, repeated or third value stops the start. The boot line lists them as `oidc_issuers` |
 | `OIDC_AUDIENCE` | **required** | audience, pinned on every access token |
 | `OIDC_JWKS_URI` | **required** | JWKS endpoint; must be `https` unless it is loopback |
 | `COORDINATOR_PUBLIC_ORIGIN` | **required** | the origin every DPoP `htu` is compared against — never the `Host` header, which the caller controls |
@@ -376,6 +376,18 @@ way that only shows up as an accepted token that should have been refused.
 | `DPOP_JTI_MAX_ENTRIES` | `100000` | hard cap on the in-memory replay window |
 | `DPOP_REQUIRE_NONCE` | `true` | whether a proof must carry a nonce |
 | `DEVICE_CACHE_TTL_SECONDS` | `5` | in-process cache of the device binding |
+
+**Two issuers: image first, then the setting.** A version that knows only one
+issuer reads a comma-separated pair as one string that matches no token, and
+answers 401 to every member. Before rolling back to such a version, set
+`OIDC_ISSUER` back to a single issuer. `OIDC_JWKS_URI` stays one URL: both
+issuers are the same Authentik provider and share its keys.
+
+**Going back to one issuer refuses every token of the other host.** Members
+whose app still uses that host are signed out. To undo the move, point the app
+back to the old host first, and keep both issuers until no installed app version
+uses the new one. Someone whose only passkey was made on the new host cannot
+sign in on the old one.
 
 The `jti` replay window's TTL is **derived**, not configured: it is always
 `DPOP_PROOF_MAX_AGE_SECONDS + DPOP_CLOCK_SKEW_SECONDS`. Letting an operator set

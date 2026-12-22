@@ -94,7 +94,7 @@ export interface TestIssuer {
   issuer: string;
   audience: string;
   kid: string;
-  mint(claims?: Record<string, unknown>, options?: { expiresIn?: string; kid?: string }): Promise<string>;
+  mint(claims?: Record<string, unknown>, options?: { expiresIn?: string; kid?: string; issuer?: string; audience?: string }): Promise<string>;
 }
 
 /** An in-memory OIDC issuer: RS256 like Authentik's default provider. */
@@ -115,8 +115,9 @@ export async function makeIssuer(options: { issuer?: string; audience?: string; 
     async mint(claims = {}, opts = {}) {
       return new SignJWT({ ...claims })
         .setProtectedHeader({ alg: 'RS256', kid: opts.kid ?? kid })
-        .setIssuer(issuer)
-        .setAudience(audience)
+        // Same key, another issuer: one Authentik provider signs for every host it answers on.
+        .setIssuer(opts.issuer ?? issuer)
+        .setAudience(opts.audience ?? audience)
         .setSubject((claims['sub'] as string) ?? randomUUID())
         .setIssuedAt()
         .setExpirationTime(opts.expiresIn ?? '5m')

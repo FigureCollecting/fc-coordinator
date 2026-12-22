@@ -59,7 +59,8 @@ export type AccessTokenResult =
 export interface AccessTokenVerifierOptions {
   /** Key resolver. Production: createRemoteJwks. Tests: a local JWKS. */
   jwks: JWTVerifyGetKey;
-  issuer: string;
+  /** The exact `iss`, or the list it must be one of. Same keys for all of them. */
+  issuer: string | string[];
   audience: string;
   algorithms: string[];
   clockToleranceSeconds?: number;
