@@ -7,6 +7,7 @@
 //
 //   OIDC_ISSUER / OIDC_AUDIENCE     an unpinned issuer or audience accepts a
 //                                   token minted for a different application.
+//                                   One or two issuers: see resolveIssuers.
 //   OIDC_JWKS_URI                   guessing the path from the issuer works
 //                                   until an Authentik release moves it, and
 //                                   then fails at runtime rather than at boot.
@@ -56,8 +57,12 @@ const SUPPORTED_ALGORITHMS = new Set([
   'EdDSA', 'Ed25519',
 ]);
 
+/** The hostnames an http issuer may name: a local test issuer. */
+const LOOPBACK = new Set(['localhost', '127.0.0.1', '[::1]']);
+
 export interface AuthConfig {
-  issuer: string;
+  /** One or two exact `iss` values. Two only while the sign-in host is moving. */
+  issuers: string[];
   audience: string;
   jwksUri: URL;
   /**
@@ -167,8 +172,44 @@ export function resolveRoutePrefix(env: Env = process.env): string {
   return raw === undefined ? DEFAULT_ROUTE_PREFIX : validateRoutePrefix(raw);
 }
 
+const MAX_ISSUERS = 2;
+
+/**
+ * OIDC_ISSUER: one exact issuer, or two separated by a comma. Authentik derives
+ * `iss` from the request's host, so one provider reached on two public hosts
+ * mints two issuers with the same keys; two is what a host move needs, no more.
+ *
+ * Each value is compared byte for byte with `iss`, so nothing is normalised and
+ * a list is refused rather than repaired. Whitespace around the whole value is
+ * trimmed only for a single issuer, as every other required setting does. The
+ * errors name the element by position, never by value.
+ */
+function resolveIssuers(env: Env): string[] {
+  const key = 'OIDC_ISSUER';
+  const single = required(env, key);
+  const issuers = single.includes(',') ? env[key]!.split(',') : [single];
+
+  issuers.forEach((issuer, index) => {
+    const name = `${key} element ${index + 1}`;
+    if (issuer === '') throw new Error(`${name} is empty`);
+    if (/\s/.test(issuer)) throw new Error(`${name} must not contain whitespace`);
+    if (!URL.canParse(issuer)) throw new Error(`${name} must be an absolute URL`);
+    const url = new URL(issuer);
+    if (url.protocol !== 'https:' && !(url.protocol === 'http:' && LOOPBACK.has(url.hostname))) {
+      throw new Error(`${name} must use https unless it is loopback`);
+    }
+    // The boot line prints the issuers.
+    if (url.username !== '' || url.password !== '') throw new Error(`${name} must not carry credentials`);
+  });
+  if (new Set(issuers).size !== issuers.length) throw new Error(`${key} names the same issuer more than once`);
+  if (issuers.length > MAX_ISSUERS) {
+    throw new Error(`${key} must name at most ${MAX_ISSUERS} issuers, got ${issuers.length}`);
+  }
+  return issuers;
+}
+
 export function resolveAuthConfig(env: Env = process.env): AuthConfig {
-  const issuer = required(env, 'OIDC_ISSUER');
+  const issuers = resolveIssuers(env);
   const audience = required(env, 'OIDC_AUDIENCE');
 
   const jwksRaw = required(env, 'OIDC_JWKS_URI');
@@ -216,7 +257,7 @@ export function resolveAuthConfig(env: Env = process.env): AuthConfig {
   const clockSkewSeconds = positiveNumber(env, 'DPOP_CLOCK_SKEW_SECONDS', 5, { allowZero: true });
 
   return {
-    issuer,
+    issuers,
     audience,
     jwksUri,
     jwksPath,

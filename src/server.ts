@@ -17,7 +17,8 @@
 //      unset, nothing is exported) and OTEL_PROPAGATION_ALLOWLIST for the hosts
 //      an outbound traceparent may go to (default: in-cluster names),
 //      OIDC_ISSUER / OIDC_AUDIENCE / OIDC_JWKS_URI / COORDINATOR_PUBLIC_ORIGIN
-//      (all REQUIRED, no defaults — see auth/config.ts for why) plus the
+//      (all REQUIRED, no defaults — see auth/config.ts for why; OIDC_ISSUER
+//      takes one issuer, or two separated by a comma) plus the
 //      optional DPOP_* and DEVICE_CACHE_TTL_SECONDS tuning knobs,
 //      IDP_PUBLIC_HOST, REQUIRED only when an IdP URL names the in-cluster
 //      Authentik mirror: it is the public authority every such request
@@ -86,7 +87,7 @@ const app = buildApp({
       // cannot reassemble them wrongly — which it previously could, invisibly,
       // because this file is outside the coverage gate.
       jwks: createJwksFor(authConfig.jwksPath),
-      issuer: authConfig.issuer,
+      issuer: authConfig.issuers,
       audience: authConfig.audience,
       algorithms: authConfig.oidcAlgorithms,
     }),
@@ -130,6 +131,8 @@ app.log.info(
     // The credential's own path is logged by initOpenFgaAuth; this is the
     // edge's half, and the two can legitimately differ during a migration.
     idp: authConfig.jwksPath.description,
+    // The exact `iss` values an access token may carry: public URLs, no secret.
+    oidc_issuers: authConfig.issuers.join(','),
   },
   'coordinator starting',
 );

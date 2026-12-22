@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { SignJWT, exportJWK, generateKeyPair, type JSONWebKeySet } from 'jose';
 import * as http from 'node:http';
 import { createAccessTokenVerifier, createJwksFor, createRemoteJwks } from './oidc.js';
+import { resolveAuthConfig } from './config.js';
 import { resolveIdpPath } from '../entitlements/index.js';
 import { TEST_AUDIENCE, TEST_ISSUER, makeIssuer, serveJwks } from '../../test/helpers/auth.js';
 import { startFakeAuthentik } from '../../test/helpers/fakeAuthentik.js';
@@ -91,6 +92,65 @@ describe('createAccessTokenVerifier', () => {
     expect(await strict(justExpired)).toEqual({ ok: false, reason: 'expired' });
     // The default tolerance absorbs the same token: skew is allowed on purpose.
     expect((await (await verifier()).verify(justExpired)).ok).toBe(false);
+  });
+
+  describe('with two issuers configured (one provider and key set, two public hosts)', () => {
+    const OLD = 'https://auth.mindsignals1.com/application/o/fc-coordinator/';
+    const NEW = 'https://login.figurecollecting.com/application/o/fc-coordinator/';
+    const { issuers } = resolveAuthConfig({
+      OIDC_ISSUER: `${OLD},${NEW}`,
+      OIDC_AUDIENCE: TEST_AUDIENCE,
+      OIDC_JWKS_URI: `${OLD}jwks/`,
+      COORDINATOR_PUBLIC_ORIGIN: 'https://api.test.invalid',
+    });
+
+    it.each([OLD, NEW])('accepts a token of %s', async (iss) => {
+      const { issuer, verify } = await verifier({ issuer: issuers });
+      expect(await verify(await issuer.mint({ sub: SUBJECT }, { issuer: iss }))).toMatchObject({
+        ok: true,
+        token: { sub: SUBJECT },
+      });
+    });
+
+    it.each([
+      ['a third issuer', 'https://third.test.invalid/application/o/fc-coordinator/'],
+      ['another application on an accepted host', 'https://auth.mindsignals1.com/application/o/openfga/'],
+      ['an accepted issuer with a suffix', `${NEW}x`],
+      ['an accepted issuer cut short', NEW.slice(0, -1)],
+      ['the raw configured list', `${OLD},${NEW}`],
+      ['an empty issuer', ''],
+    ])('refuses %s with wrong_issuer', async (_label, iss) => {
+      const { issuer, verify } = await verifier({ issuer: issuers });
+      expect(await verify(await issuer.mint({ sub: SUBJECT }, { issuer: iss }))).toEqual({
+        ok: false,
+        reason: 'wrong_issuer',
+      });
+    });
+
+    it.each([OLD, NEW])('still checks signature, audience and expiry for %s', async (iss) => {
+      const { issuer, verify } = await verifier({ issuer: issuers });
+      const foreign = await makeIssuer();
+      expect(await verify(await foreign.mint({ sub: SUBJECT }, { issuer: iss }))).toEqual({
+        ok: false,
+        reason: 'bad_signature',
+      });
+      expect(await verify(await issuer.mint({ sub: SUBJECT }, { issuer: iss, audience: 'other-app' }))).toEqual({
+        ok: false,
+        reason: 'wrong_audience',
+      });
+      expect(await verify(await issuer.mint({ sub: SUBJECT }, { issuer: iss, expiresIn: '-60s' }))).toEqual({
+        ok: false,
+        reason: 'expired',
+      });
+    });
+
+    it('refuses the second issuer while only the first is configured', async () => {
+      const { issuer, verify } = await verifier({ issuer: [OLD] });
+      expect(await verify(await issuer.mint({ sub: SUBJECT }, { issuer: NEW }))).toEqual({
+        ok: false,
+        reason: 'wrong_issuer',
+      });
+    });
   });
 
   it('rejects an issuer mismatch as a distinct reason when the key still resolves', async () => {

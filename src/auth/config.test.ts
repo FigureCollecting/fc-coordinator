@@ -12,7 +12,7 @@ describe('resolveAuthConfig', () => {
   it('resolves a complete environment with the documented defaults', () => {
     const config = resolveAuthConfig(COMPLETE);
     expect(config).toMatchObject({
-      issuer: COMPLETE.OIDC_ISSUER,
+      issuers: [COMPLETE.OIDC_ISSUER],
       audience: 'fc-coordinator',
       origin: 'https://api.figurecollecting.com',
       proofMaxAgeSeconds: 30,
@@ -21,6 +21,61 @@ describe('resolveAuthConfig', () => {
       requireNonce: true,
     });
     expect(config.jwksUri.href).toBe(COMPLETE.OIDC_JWKS_URI);
+  });
+
+  describe('OIDC_ISSUER: one or two exact issuers', () => {
+    const OLD = 'https://auth.mindsignals1.com/application/o/fc-coordinator/';
+    const NEW = 'https://login.figurecollecting.com/application/o/fc-coordinator/';
+    const issuers = (value: string) => resolveAuthConfig({ ...COMPLETE, OIDC_ISSUER: value }).issuers;
+
+    it('keeps one issuer exactly as written, trimming only around the whole value as before', () => {
+      expect(issuers(OLD)).toEqual([OLD]);
+      expect(issuers(` ${OLD}\n`)).toEqual([OLD]);
+      // No normalisation: the value is compared byte for byte with `iss`.
+      expect(issuers('https://AUTH.example.com')).toEqual(['https://AUTH.example.com']);
+    });
+
+    it('takes two, in the order given, and leaves every other setting alone', () => {
+      expect(issuers(`${OLD},${NEW}`)).toEqual([OLD, NEW]);
+      expect(resolveAuthConfig({ ...COMPLETE, OIDC_ISSUER: `${OLD},${NEW}` })).toEqual({
+        ...resolveAuthConfig({ ...COMPLETE, OIDC_ISSUER: OLD }),
+        issuers: [OLD, NEW],
+      });
+    });
+
+    it.each([
+      ['a trailing comma', `${OLD},`, /empty/],
+      ['a leading comma', `,${OLD}`, /empty/],
+      ['a doubled comma', `${OLD},,${NEW}`, /empty/],
+      ['only a comma', ',', /empty/],
+      ['a blank element', `${OLD}, `, /whitespace/],
+      ['the same issuer twice', `${OLD},${OLD}`, /more than once/],
+      ['a space after the comma', `${OLD}, ${NEW}`, /whitespace/],
+      ['whitespace around a pair', `${OLD},${NEW}\n`, /whitespace/],
+      ['whitespace inside one issuer', 'https://auth.example.com/a b/', /whitespace/],
+      ['two issuers with no comma', `${OLD} ${NEW}`, /whitespace/],
+      ['plain http, alone', 'http://auth.example.com/', /https/],
+      ['plain http, second', `${OLD},http://login.example.com/`, /https/],
+      ['another scheme on loopback', 'ftp://localhost/', /https/],
+      ['a value that is not a URL', `${OLD},fc-coordinator`, /absolute URL/],
+      ['three issuers', `${OLD},${NEW},https://third.example.com/`, /at most 2/],
+    ])('refuses to boot on %s', (_label, value, reason) => {
+      expect(() => issuers(value)).toThrow(reason);
+      expect(() => issuers(value)).toThrow(/OIDC_ISSUER/);
+    });
+
+    it('allows plain http to loopback, for a local test issuer', () => {
+      for (const local of ['http://127.0.0.1:9000/o/', 'http://localhost:9000/o/', 'http://[::1]:9000/o/']) {
+        expect(issuers(`${local},${NEW}`)).toEqual([local, NEW]);
+      }
+    });
+
+    it('refuses credentials in an issuer, and does not repeat them: the boot line prints this value', () => {
+      for (const value of ['https://user:PLANTED@auth.example.com/', 'https://PLANTED@auth.example.com/']) {
+        expect(() => issuers(value)).toThrow(/OIDC_ISSUER.*credentials/);
+        expect(() => issuers(value)).not.toThrow(/PLANTED/);
+      }
+    });
   });
 
   it('DERIVES the jti window from the iat window so the two cannot drift apart', () => {

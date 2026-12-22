@@ -197,7 +197,7 @@ describe('the JWKS fetch through the mirror', () => {
     });
     const verify = createAccessTokenVerifier({
       jwks: createJwksFor(config.jwksPath),
-      issuer: config.issuer,
+      issuer: config.issuers,
       audience: config.audience,
       algorithms: ['RS256'],
     });
