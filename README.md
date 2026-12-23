@@ -365,7 +365,7 @@ way that only shows up as an accepted token that should have been refused.
 | Variable | Default | Meaning |
 |---|---|---|
 | `OIDC_ISSUER` | **required** | the exact Authentik issuer every access token must carry; or two, separated by a comma with no spaces, while the sign-in host is moving. Each must be `https` unless it is loopback. An empty, repeated or third value stops the start. The boot line lists them as `oidc_issuers` |
-| `OIDC_AUDIENCE` | **required** | audience, pinned on every access token |
+| `OIDC_AUDIENCE` | **required** | our client id: every access token must name it as its only audience and as its client (`azp`), and carry the scope `openid` |
 | `OIDC_JWKS_URI` | **required** | JWKS endpoint; must be `https` unless it is loopback |
 | `COORDINATOR_PUBLIC_ORIGIN` | **required** | the origin every DPoP `htu` is compared against — never the `Host` header, which the caller controls |
 | `OIDC_ALGORITHMS` | `RS256,ES256,PS256` | accepted access-token algorithms |

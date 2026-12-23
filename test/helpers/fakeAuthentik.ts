@@ -142,7 +142,8 @@ export async function startFakeAuthentik(): Promise<FakeAuthentik> {
 
         // The token endpoint. `iss` comes from THIS request, as Authentik's does.
         const issuer = issuerFor(call);
-        const token = await new SignJWT({})
+        // As Authentik fills every access token, a machine's included.
+        const token = await new SignJWT({ azp: 'openfga', scope: 'openid', auth_time: Math.floor(Date.now() / 1000) })
           .setProtectedHeader({ alg: 'RS256', kid: 'authentik-kid-1' })
           .setIssuer(issuer)
           .setAudience('openfga')
