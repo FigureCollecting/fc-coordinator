@@ -1,8 +1,8 @@
 // IMPORT-FILL unit 2A, F14: a hostile export cannot turn 2 MiB of junk ids into unbounded writes. The
 // placeholder budget (src/import/placeholder.ts PLACEHOLDER_BUDGET) holds an import to 20,000 new
-// placeholders and 40,000 placeholder copies (U3-2: one import reaches the 20,000 member cap), spent
+// placeholders and 20,000 placeholder copies (U3-2: one import reaches the 20,000 member cap), spent
 // Owned rows first; the rest stay unresolved. U3-2 B4 and B6: a 20,000-row first import in one go, and
-// a sibling device's Push applied while a 5,000-row import runs. Run this file under a 2 GB memory
+// a sibling device's Push applied while an import runs. Run this file under a 2 GB memory
 // cap. Real migrated Postgres, a fake SpineRead that knows no id. Never prod.
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -12,7 +12,7 @@ import { create } from '@bufbuild/protobuf';
 import { PushOutcome, SyncOp, canonicalVersion } from '@figurecollecting/fc-api-contract';
 import { GetProductsResponseSchema } from '@figurecollecting/ingest-contract/read';
 import type pg from 'pg';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { CLOSE, CLOSE_DUE_CAP, CLOSE_RECENT_CAP, DUE, RECENT } from '../../src/import/demand-close.js';
 import { PICK, dispatchDemand } from '../../src/import/demand-dispatch.js';
 import { EXTRA_CANDIDATES, FULL, PENDING, sweepDemand } from '../../src/import/demand-topup.js';
@@ -62,12 +62,14 @@ beforeAll(async () => {
   h = await startSyncApp(db.app, undefined, undefined, undefined, { import: { db: timed(db.app), spineRead: new SpineReadClient(spine.baseUrl), occIdKey: KEY } });
 }, 240_000);
 
-/** How long each import transaction held its user's lock: from pg_advisory_xact_lock to COMMIT. */
+/** How long each import transaction held its user's lock: from pg_advisory_xact_lock (no import here waits for it) to COMMIT. */
 const lockHeld: number[] = [];
 /** How many statements each import transaction sent while it held the lock, COMMIT included. */
 const lockStatements: number[] = [];
 /** When the import's lock was taken last (performance.now()), 0 while none is held. */
 let lockTakenAt = 0;
+/** While set, an import that has its lock goes on only once this settles. */
+let pause: Promise<void> | undefined;
 
 /** The import's pool, with every connection timing its user's lock. */
 function timed(pool: pg.Pool): pg.Pool {
@@ -89,6 +91,7 @@ function timed(pool: pg.Pool): pg.Pool {
               if (text.startsWith('SELECT pg_advisory_xact_lock')) {
                 lockTakenAt = performance.now();
                 lockStatements.push(0);
+                await pause;
               }
               if ((text === 'COMMIT' || text === 'ROLLBACK') && lockTakenAt > 0) {
                 lockHeld.push(performance.now() - lockTakenAt);
@@ -204,7 +207,7 @@ describe('U3-1 CHAL2 S-A: the starting window goes before the spill-over at Q < 
   }, 300_000);
 });
 
-describe('F14: the placeholder budget (U3-2 B5: 20,000 new, 40,000 copies, 20,000 a member)', () => {
+describe('F14: the placeholder budget (U3-2 B5: 20,000 new, 20,000 copies, 20,000 a member)', () => {
   it('a 2 MiB all-unknown export: 20,000 placeholders in line order, the rest unresolved, well inside the 120 s request timeout', async () => {
     const a = await SyncCaller.enrol(h);
     const file = hostile(10_000_000);
@@ -247,14 +250,14 @@ describe('F14: the placeholder budget (U3-2 B5: 20,000 new, 40,000 copies, 20,00
     expect(ms).toBeLessThan(100_000);
   }, 600_000);
 
-  it('a 2 MiB Count-99 export stops at 40,000 placeholder copies', async () => {
+  it('a 2 MiB Count-99 export stops at 20,000 placeholder copies', async () => {
     const b = await SyncCaller.enrol(h);
     const file = hostile(50_000_000, 99);
     const res = ok(await b.importMfcExport({ csvText: file.csv, exportDate: '2026-12-01' }));
-    // 404 rows of 99 = 39,996 copies; the 405th would pass 40,000.
-    expect(res).toMatchObject({ added: 404, occurrencesAdded: 39_996 });
-    expect(res.unresolved).toHaveLength(file.rows - 404);
-    expect(await held(b.userId)).toEqual({ placeholders: 404, copies: 39_996 });
+    // 202 rows of 99 = 19,998 copies; the 203rd would pass 20,000.
+    expect(res).toMatchObject({ added: 202, occurrencesAdded: 19_998 });
+    expect(res.unresolved).toHaveLength(file.rows - 202);
+    expect(await held(b.userId)).toEqual({ placeholders: 202, copies: 19_998 });
   }, 300_000);
 });
 
@@ -301,7 +304,8 @@ describe('U3-2: one import is enough, and the lock is short', () => {
     // Set-based: a few dozen statements under the lock for 86,000 events, where the per-event loop
     // sent two an event. Counted, so it holds on any runner.
     expect(lockHeld).toHaveLength(1);
-    expect(lockStatements[0]!).toBeLessThan(100);
+    // Five portions of about 20 statements each, and what the import reads and writes once.
+    expect(lockStatements[0]!).toBeLessThan(150);
     // The plan's time bounds (U3-2 B4), only when asked for (U3_2_TIMING=1) on a quiet machine: the
     // lock measured 5.8 s at a load average of about 7, but 9 to 17 s at 14 to 36, so the clock
     // fails a busy runner while the statement count above still holds the change.
@@ -311,37 +315,44 @@ describe('U3-2: one import is enough, and the lock is short', () => {
     }
   }, 300_000);
 
-  it('B6: a sibling device\'s Push while a 5,000-row first import holds the lock waits and is APPLIED, on a key the import writes too', async () => {
+  it('B6: a sibling device\'s Push while a first import holds the lock waits and is APPLIED, on a key the import writes too', async () => {
     const a = await SyncCaller.enrol(h);
     const b = await SyncCaller.sibling(h, a);
-    const file = firstExport(40_000_000, 5_000);
+    // A small file: what is tested is the order, and a Push waits no longer than 5 s for the lock.
+    const file = firstExport(40_000_000, 100);
     const key = `uf/${ph('mfc', file.ids[0]!)}/label`;
     const basis = ok(await b.delta({ cursor: '', limit: 1 })).nextCursor;
-    lockHeld.length = 0;
     lockTakenAt = 0;
+    let goOn!: () => void;
+    pause = new Promise((resolve) => (goOn = resolve));
     const importing = a.importMfcExport({ csvText: file.csv, exportDate: '2026-12-01' });
-    // Push only once the import holds the member's lock.
-    for (let i = 0; i < 2_000 && lockTakenAt === 0; i += 1) await new Promise((r) => setTimeout(r, 5));
-    expect(lockTakenAt).toBeGreaterThan(0);
-    const pushedAt = performance.now();
+    // Push only once the import holds the member's lock, and let the import go on only once the Push waits for it.
+    await vi.waitFor(() => expect(lockTakenAt).toBeGreaterThan(0), { timeout: 30_000, interval: 5 });
     const note = `uf/${ph('mfc', '99999999')}/note`;
     const version = (counter: number) => canonicalVersion({ instant: new Date(), counter, deviceId: b.deviceId });
-    const pushed = await b.push({
+    const pushing = b.push({
       clientId: randomUUID(),
       events: [
         { facetKey: note, version: version(0), op: SyncOp.UPSERT, payload: JSON.stringify({ note: 'mine', ...DISPLAY }), basis },
         { facetKey: key, version: version(1), op: SyncOp.UPSERT, payload: JSON.stringify({ name: 'Mine', ...DISPLAY }), basis },
       ],
     });
-    const waited = performance.now() - pushedAt;
-    const res = ok(await importing);
-    process.stdout.write(`U3-2 B6: 5,000 rows: lock held ${lockHeld[0]?.toFixed(0)} ms; the sibling's Push answered after ${waited.toFixed(0)} ms\n`);
+    await vi.waitFor(
+      async () => {
+        const { rows } = await db.admin.query("SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted AND objid = (hashtext($1)::bigint & 4294967295)::oid", [a.userId]);
+        expect(rows).toHaveLength(1);
+      },
+      { timeout: 4_000, interval: 5 },
+    );
+    pause = undefined;
+    goOn();
+    const [pushed, imported] = await Promise.all([pushing, importing]);
+    const res = ok(imported);
     // Not UNAVAILABLE: the Push waited for the import's commit and was decided after it. The edit to a
     // key the import wrote after the edit's basis is a late edit, decided by the import's rule
     // (import.proto LATE EDITS AND REPLAY), exactly as for any Push that follows an import.
     expect(ok(pushed).results.map((r) => r.outcome)).toEqual([PushOutcome.APPLIED, PushOutcome.STALE]);
-    expect(res.added).toBe(5_000);
-    expect(waited).toBeGreaterThan(0);
+    expect(res.added).toBe(100);
     const facet = async (k: string) =>
       (await db.admin.query<{ payload: string }>('SELECT payload FROM facet_state WHERE user_id = $1 AND facet_key = $2', [a.userId, k])).rows.map((r) => JSON.parse(r.payload) as object);
     expect(await facet(note)).toEqual([{ note: 'mine', ...DISPLAY }]);

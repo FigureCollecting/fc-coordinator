@@ -28,7 +28,7 @@
     "@connectrpc/connect-fastify": "^2.2.0",
     "@connectrpc/connect-node": "^2.2.0",
     "@figurecollecting/fc-api-contract": "^0.12.0",
-    "@figurecollecting/fc-shared": "1.11.0",
+    "@figurecollecting/fc-shared": "1.11.1",
     "@figurecollecting/ingest-contract": "^0.9.0",
     "@opentelemetry/api": "^1.9.1",
     "@opentelemetry/context-async-hooks": "^2.12.1",
@@ -39,7 +39,7 @@
     "@opentelemetry/sdk-trace": "^2.12.1",
     "@opentelemetry/semantic-conventions": "^1.43.0",
     "ajv": "^8.20.0",
-    "axios": "^1.21.0",
+    "axios": "^1.22.0",
     "fastify": "^5.12.6",
     "jose": "^6.2.12",
     "pg": "^8.23.0"

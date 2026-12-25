@@ -43,7 +43,7 @@ npm start        # node dist/server.js
 | `SERVICE_VERSION` | `unknown` | the commit the image was built from, stamped by the image build (CI passes `github.sha`); reported as `version` on every log line and `service.version` on every span |
 | `DATABASE_URL` | unset | full DSN; when unset the discrete `PG*` variables are used |
 | `PGHOST` `PGPORT` `PGUSER` `PGPASSWORD` `PGDATABASE` | libpq defaults | discrete connection settings |
-| `PG_POOL_MAX` | `10` | pool size |
+| `PG_POOL_MAX` | `10` | connections in all: one is `/healthz`'s own, the rest are the pool |
 | `PGSSLMODE` | unset | `disable` \| `require` \| `verify-full`; production uses `verify-full` |
 | `PGSSLROOTCERT` | unset | path to the CA PEM for `verify-full` (contents are read, not the path) |
 | `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | unset | the collector's **OTLP gRPC** endpoint (`http://<host>:4317`); falls back to `OTEL_EXPORTER_OTLP_ENDPOINT`. Unset means nothing is exported; spans still record, so log lines keep their `trace_id`. An HTTP collector (`:4318`) is not supported |
@@ -890,6 +890,18 @@ frames, bases and pending figure items; `0006_import_reimport.sql` which copies
 an import removed, the knowing keeps and the latest export's rows). Each write
 is versioned `<server instant>#<import number>#<server device>` above the
 facet's own and displayed at the export date, UTC.
+
+One import takes at most 20,000 copies (INVALID_ARGUMENT past it). It reads the
+figures of its file and of the last import, not all that the member holds, and
+decides and writes them in portions inside one transaction; these figures may
+have 40,000 copies on record, removed ones included (FAILED_PRECONDITION past
+it). `IMPORT_LIMITS` holds these and the other limits. Its long loops run in
+10 ms slices (`src/platform/slices.ts`), so other requests are answered
+meanwhile. A process works on one import at a time; up to 8 more wait, at most
+30 s for their turn and without a pooled connection, and past that the answer is
+UNAVAILABLE. A member has one import per process: a second is refused
+(UNAVAILABLE) while the first waits or runs. For the user's lock an import waits
+as a Push does, with its connection, for 5 s at most (UNAVAILABLE).
 
 Every figure is decided against its bases (import.proto THE FIGURE DECISION,
 `src/import/figure.ts`): MFC's Count changes are split into transitions and

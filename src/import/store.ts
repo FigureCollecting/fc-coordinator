@@ -1,8 +1,10 @@
 // SQL over migrations/0005_import.sql and 0006_import_reimport.sql, run inside the import's or the
 // Push's transaction under lockUser.
+import { batches, each, inSlices } from '../platform/slices.js';
 import type { Facet, SqlClient } from '../sync/store.js';
 import { PH_HIGH, PH_LOW } from './placeholder.js';
 import type { Comps, CopyBase, FigureItem, ImportState, KeptCopy, Row } from './plan.js';
+import type { CopyLinks } from './portion.js';
 import type { FrameBefore } from './replay.js';
 import type { Field } from './rows.js';
 
@@ -19,17 +21,38 @@ type FieldBaseRow = { head_id: string; field: Field; value: number | string | nu
 type ItemRow = { head_id: string; rev: string; raised_import: number; side: string; comps: Comps };
 type KeptRow = { occ_id: string; head_id: string; kind: KeptCopy['kind'] };
 
-function assemble(facets: FacetRow[], rowBases: RowBaseRow[], copyBases: CopyBaseRow[], fieldBases: FieldBaseRow[], items: ItemRow[], kept: KeptRow[]): ImportState {
-  const byHead = new Map<string, Map<Field, number | string | null>>();
-  for (const b of fieldBases) byHead.set(b.head_id, (byHead.get(b.head_id) ?? new Map()).set(b.field, b.value));
-  return {
-    facets: new Map(facets.map((r): [string, Facet] => [r.facet_key, { facetKey: r.facet_key, version: r.version, op: r.op, payload: r.payload }])),
-    rowBases: new Map(rowBases.map((r) => [r.mfc_id, { id: r.mfc_id, head: r.head_id, kind: r.kind, count: r.count, fields: r.fields }])),
-    copyBases: new Map(copyBases.map((r) => [r.occ_id, { head: r.head_id, kind: r.kind, removed: r.import_removed }])),
-    fieldBases: byHead,
-    items: new Map(items.map((r): [string, FigureItem] => [r.head_id, { head: r.head_id, rev: r.rev, raised: r.raised_import, side: r.side, comps: r.comps }])),
-    kept: new Map(kept.map((r) => [r.occ_id, { head: r.head_id, kind: r.kind }])),
-  };
+/** An ImportState while its rows come in. */
+class Assembly implements ImportState {
+  readonly facets = new Map<string, Facet>();
+  readonly rowBases = new Map<string, Row>();
+  readonly copyBases = new Map<string, CopyBase>();
+  readonly fieldBases = new Map<string, Map<Field, number | string | null>>();
+  readonly items = new Map<string, FigureItem>();
+  readonly kept = new Map<string, KeptCopy>();
+
+  addFacet(r: FacetRow): void {
+    this.facets.set(r.facet_key, { facetKey: r.facet_key, version: r.version, op: r.op, payload: r.payload });
+  }
+
+  addRowBase(r: RowBaseRow): void {
+    this.rowBases.set(r.mfc_id, { id: r.mfc_id, head: r.head_id, kind: r.kind, count: r.count, fields: r.fields });
+  }
+
+  addCopyBase(r: CopyBaseRow): void {
+    this.copyBases.set(r.occ_id, { head: r.head_id, kind: r.kind, removed: r.import_removed });
+  }
+
+  addFieldBase(r: FieldBaseRow): void {
+    this.fieldBases.set(r.head_id, (this.fieldBases.get(r.head_id) ?? new Map<Field, number | string | null>()).set(r.field, r.value));
+  }
+
+  addItem(r: ItemRow): void {
+    this.items.set(r.head_id, { head: r.head_id, rev: r.rev, raised: r.raised_import, side: r.side, comps: r.comps });
+  }
+
+  addKept(r: KeptRow): void {
+    this.kept.set(r.occ_id, { head: r.head_id, kind: r.kind });
+  }
 }
 
 const ROW_BASES = 'SELECT mfc_id, head_id, kind, count, fields FROM import_row_base WHERE user_id = $1';
@@ -38,21 +61,111 @@ const FIELD_BASES = 'SELECT head_id, field, value FROM import_field_base WHERE u
 const ITEMS = 'SELECT head_id, rev, raised_import, side, comps FROM import_figure_item WHERE user_id = $1';
 const KEPT = 'SELECT occ_id, head_id, kind FROM import_kept_copy WHERE user_id = $1';
 
-/** The user's whole state an import decides on: the facets it reads, the bases, items and keeps. */
-export async function readImportState(tx: SqlClient, userId: string): Promise<ImportState> {
-  const facets = await tx.query<FacetRow>(
-    `SELECT facet_key, version, op, payload FROM facet_state
-      WHERE user_id = $1 AND (facet_key LIKE 'occ/%' OR facet_key LIKE 'uf/%' OR facet_key LIKE 'imp/mfc/figure/%' OR facet_key LIKE 'imp/mfc/change/%')`,
-    [userId],
+const FACETS = 'SELECT facet_key, version, op, payload FROM facet_state WHERE user_id = $1 AND facet_key = ANY($2::text[])';
+
+const occKeys = (occ: string): string[] => ['head', 'status', 'origin', 'collection'].map((f) => `occ/${occ}/${f}`);
+/** A figure's values and pending item. */
+const figureKeys = (S: string): string[] => [...['score', 'note', 'wishability'].map((f) => `uf/${S}/${f}`), `imp/mfc/figure/${S}`];
+const changeKey = (S: string): string => `imp/mfc/change/${S}`;
+/** An import replaces change entries and never reads one: whether each is there, and its version. */
+const CHANGES = "SELECT facet_key, version, op, '' AS payload FROM facet_state WHERE user_id = $1 AND facet_key = ANY($2::text[])";
+
+
+/** The rows of the member's last import, by MFC id: the figures it may have to take back. */
+export async function readRowBases(tx: SqlClient, userId: string): Promise<Map<string, Row>> {
+  const st = new Assembly();
+  const { rows } = await tx.query<RowBaseRow>(ROW_BASES, [userId]);
+  await inSlices(each(rows, (r) => st.addRowBase(r)));
+  return st.rowBases;
+}
+
+/** Heads, ids, copies or facet keys one statement names: its parameters are written out, and its rows parsed, in one go. */
+const READ_BATCH = 10_000;
+
+/** `sql` for each batch of `values`, each row given to `add`; a value may stand for several facet keys. */
+async function batched<R extends object>(tx: SqlClient, userId: string, sql: string, values: Iterable<string>, add: (row: R) => void, keysOf = (value: string): string[] => [value]): Promise<void> {
+  const keys = keysOf('').length;
+  for (const some of batches(values, READ_BATCH, () => keys)) {
+    const { rows } = await tx.query<R>(sql, [userId, some.flatMap((value) => keysOf(value))]);
+    await inSlices(each(rows, add));
+  }
+}
+
+/**
+ * Every copy on record whose head or base is one of `heads` or whose origin is a row of `ids` (as
+ * figureOccs finds those of one figure), and which of them it names. Undefined past `most` copies.
+ */
+export async function readCopyLinks(tx: SqlClient, userId: string, heads: ReadonlySet<string>, ids: ReadonlySet<string>, most: number): Promise<Map<string, CopyLinks> | undefined> {
+  const out = new Map<string, CopyLinks>();
+  const of = (occ: string): CopyLinks => {
+    let links = out.get(occ);
+    if (links === undefined) out.set(occ, (links = { heads: [] }));
+    return links;
+  };
+  type Via = { occ: string; via: string };
+  for (const [sql, values, add] of [
+    [`SELECT split_part(facet_key, '/', 2) AS occ, occ_head AS via FROM facet_state WHERE user_id = $1 AND occ_head = ANY($2::text[])`, heads, (r: Via) => of(r.occ).heads.push(r.via)],
+    [`SELECT split_part(facet_key, '/', 2) AS occ, occ_origin AS via FROM facet_state WHERE user_id = $1 AND occ_origin = ANY($2::text[])`, ids, (r: Via) => (of(r.occ).origin = r.via)],
+    ['SELECT occ_id::text AS occ, head_id::text AS via FROM import_copy_base WHERE user_id = $1 AND head_id = ANY($2::uuid[])', heads, (r: Via) => of(r.occ).heads.push(r.via)],
+  ] as const) {
+    // Batch by batch, none answering more than decides it: one row id may stand for a hundred copies.
+    for (const some of batches(values, READ_BATCH)) {
+      await batched<Via>(tx, userId, `${sql} LIMIT ${most + 1}`, some, add);
+      if (out.size > most) return undefined;
+    }
+  }
+  return out;
+}
+
+/** Those of `heads` the member holds a value, an item, a change entry or a field base under. */
+export async function headsWithValues(tx: SqlClient, userId: string, heads: Iterable<string>): Promise<Set<string>> {
+  const out = new Set<string>();
+  // One probe a head for its values, whatever fields they are: '0' is the character after '/'.
+  await batched<{ head: string }>(
+    tx,
+    userId,
+    `SELECT h.head FROM unnest($2::text[]) AS h(head)
+       CROSS JOIN LATERAL (SELECT 1 FROM facet_state f WHERE f.user_id = $1 AND f.facet_key >= 'uf/' || h.head || '/' AND f.facet_key < 'uf/' || h.head || '0' LIMIT 1) AS one`,
+    heads,
+    (r) => void out.add(r.head),
   );
-  return assemble(
-    facets.rows,
-    (await tx.query<RowBaseRow>(ROW_BASES, [userId])).rows,
-    (await tx.query<CopyBaseRow>(COPY_BASES, [userId])).rows,
-    (await tx.query<FieldBaseRow>(FIELD_BASES, [userId])).rows,
-    (await tx.query<ItemRow>(ITEMS, [userId])).rows,
-    (await tx.query<KeptRow>(KEPT, [userId])).rows,
+  await batched<{ facet_key: string }>(
+    tx,
+    userId,
+    'SELECT facet_key FROM facet_state WHERE user_id = $1 AND facet_key = ANY($2::text[])',
+    heads,
+    (r) => void out.add(r.facet_key.slice(r.facet_key.lastIndexOf('/') + 1)),
+    (hd) => [`imp/mfc/figure/${hd}`, changeKey(hd)],
   );
+  await batched<{ head: string }>(tx, userId, 'SELECT DISTINCT head_id::text AS head FROM import_field_base WHERE user_id = $1 AND head_id = ANY($2::uuid[])', heads, (r) => void out.add(r.head));
+  return out;
+}
+
+/** What an import holds whole: its pending figure items, and the copies the member chose to keep. */
+export async function readItemsAndKept(tx: SqlClient, userId: string): Promise<Pick<ImportState, 'items' | 'kept'>> {
+  const st = new Assembly();
+  for (const r of (await tx.query<ItemRow>(ITEMS, [userId])).rows) st.addItem(r);
+  for (const r of (await tx.query<KeptRow>(KEPT, [userId])).rows) st.addKept(r);
+  return { items: st.items, kept: st.kept };
+}
+
+/** What a portion's decision reads of the figures `heads` and the copies `occs`: their facets, copy bases and field bases. */
+export async function readPortion(tx: SqlClient, userId: string, heads: ReadonlySet<string>, occs: readonly string[]): Promise<Pick<ImportState, 'facets' | 'copyBases' | 'fieldBases'>> {
+  const st = new Assembly();
+  const addFacet = (r: FacetRow): void => st.addFacet(r);
+  await batched<CopyBaseRow>(tx, userId, `${COPY_BASES} AND occ_id = ANY($2::uuid[])`, occs, (r) => st.addCopyBase(r));
+  await batched<FieldBaseRow>(tx, userId, `${FIELD_BASES} AND head_id = ANY($2::uuid[])`, heads, (r) => st.addFieldBase(r));
+  await batched(tx, userId, FACETS, occs, addFacet, occKeys);
+  await batched(tx, userId, FACETS, heads, addFacet, figureKeys);
+  await batched(tx, userId, CHANGES, heads, addFacet, (S) => [changeKey(S)]);
+  return { facets: st.facets, copyBases: st.copyBases, fieldBases: st.fieldBases };
+}
+
+/** The current facets under `keys`, by key. */
+export async function readFacets(tx: SqlClient, userId: string, keys: readonly string[]): Promise<Map<string, Facet>> {
+  const st = new Assembly();
+  await batched<FacetRow>(tx, userId, FACETS, keys, (r) => st.addFacet(r));
+  return st.facets;
 }
 
 /**
@@ -80,21 +193,14 @@ export async function figureOccs(tx: SqlClient, userId: string, S: string, ids: 
  */
 export async function readFigureState(tx: SqlClient, userId: string, S: string, ids: readonly string[]): Promise<ImportState> {
   const occIds = await figureOccs(tx, userId, S, ids);
-  const keys = [
-    ...occIds.flatMap((occ) => ['head', 'status', 'origin', 'collection'].map((f) => `occ/${occ}/${f}`)),
-    ...['score', 'note', 'wishability'].map((f) => `uf/${S}/${f}`),
-    `imp/mfc/figure/${S}`,
-    `imp/mfc/change/${S}`,
-  ];
-  const facets = await tx.query<FacetRow>('SELECT facet_key, version, op, payload FROM facet_state WHERE user_id = $1 AND facet_key = ANY($2::text[])', [userId, keys]);
-  return assemble(
-    facets.rows,
-    (await tx.query<RowBaseRow>(`${ROW_BASES} AND head_id = $2`, [userId, S])).rows,
-    (await tx.query<CopyBaseRow>(`${COPY_BASES} AND occ_id = ANY($2::uuid[])`, [userId, occIds])).rows,
-    (await tx.query<FieldBaseRow>(`${FIELD_BASES} AND head_id = $2`, [userId, S])).rows,
-    (await tx.query<ItemRow>(`${ITEMS} AND head_id = $2`, [userId, S])).rows,
-    (await tx.query<KeptRow>(`${KEPT} AND head_id = $2`, [userId, S])).rows,
-  );
+  const st = new Assembly();
+  for (const r of (await tx.query<FacetRow>(FACETS, [userId, [...occIds.flatMap(occKeys), ...figureKeys(S), changeKey(S)]])).rows) st.addFacet(r);
+  for (const r of (await tx.query<RowBaseRow>(`${ROW_BASES} AND head_id = $2`, [userId, S])).rows) st.addRowBase(r);
+  for (const r of (await tx.query<CopyBaseRow>(`${COPY_BASES} AND occ_id = ANY($2::uuid[])`, [userId, occIds])).rows) st.addCopyBase(r);
+  for (const r of (await tx.query<FieldBaseRow>(`${FIELD_BASES} AND head_id = $2`, [userId, S])).rows) st.addFieldBase(r);
+  for (const r of (await tx.query<ItemRow>(`${ITEMS} AND head_id = $2`, [userId, S])).rows) st.addItem(r);
+  for (const r of (await tx.query<KeptRow>(`${KEPT} AND head_id = $2`, [userId, S])).rows) st.addKept(r);
+  return st;
 }
 
 /**
@@ -135,12 +241,31 @@ export interface RunRecord {
   exportDate: string;
   version: string;
   markerSeq: bigint;
-  figures: readonly string[];
-  /** The framed figures it wrote to or moved a base of. */
-  settled: readonly string[];
-  /** Each framed figure as it stood just before the import. */
-  before: ReadonlyMap<string, FrameBefore>;
+  /** In order; taken out as they are written. */
+  frames: Frame[];
 }
+
+/**
+ * A framed figure, kept as the JSON it is stored as. A frame refers to its import's row, that row to
+ * the marker event, the last one, and none is ever updated: so frames wait for the end of the import.
+ */
+export interface Frame {
+  head: string;
+  /** Whether the import wrote to it or moved a base of it. */
+  settled: boolean;
+  /** The figure as it stood just before the import: FrameBefore. */
+  before: string;
+  /** For SAVE_BATCH: three rows, and one more for each copy it lists. */
+  weight: number;
+}
+
+export const frameRow = (head: string, settled: boolean, before: FrameBefore): Frame => ({ head, settled, before: JSON.stringify(before), weight: 3 + before.occs.length });
+
+/**
+ * The most rows one statement carries: its parameters are written out in one go, which holds up every
+ * other request. A frame counts as three rows and one more for each copy it lists.
+ */
+const SAVE_BATCH = 5_000;
 
 /** Record an import and the figures it framed, each with whether it settled it. */
 export async function recordRun(tx: SqlClient, userId: string, run: RunRecord): Promise<void> {
@@ -151,11 +276,17 @@ export async function recordRun(tx: SqlClient, userId: string, run: RunRecord): 
     run.version,
     run.markerSeq.toString(),
   ]);
-  await tx.query(
-    `INSERT INTO import_frame (user_id, import_number, head_id, settled, before)
-     SELECT $1, $2, f.h, f.h = ANY($4::uuid[]), f.before FROM unnest($3::uuid[], $5::jsonb[]) AS f(h, before)`,
-    [userId, run.importNumber, run.figures, run.settled, run.figures.map((S) => JSON.stringify(run.before.get(S)))],
-  );
+  const taken = function* (): Generator<Frame> {
+    run.frames.reverse();
+    for (let f = run.frames.pop(); f !== undefined; f = run.frames.pop()) yield f;
+  };
+  for (const frames of batches(taken(), SAVE_BATCH, (f) => f.weight)) {
+    await tx.query(
+      `INSERT INTO import_frame (user_id, import_number, head_id, settled, before)
+       SELECT $1, $2, f.h, f.h = ANY($4::uuid[]), f.before FROM unnest($3::uuid[], $5::jsonb[]) AS f(h, before)`,
+      [userId, run.importNumber, frames.map((f) => f.head), frames.filter((f) => f.settled).map((f) => f.head), frames.map((f) => f.before)],
+    );
+  }
 }
 
 export interface BaseMoves {
@@ -171,7 +302,7 @@ export interface BaseMoves {
 
 /** Move the bases a settlement or an answer moved, the pending figure items and the knowing keeps. */
 export async function saveBases(tx: SqlClient, userId: string, importNumber: number, bases: BaseMoves): Promise<void> {
-  if (bases.rows.length > 0) {
+  for (const rows of batches(bases.rows, SAVE_BATCH)) {
     await tx.query(
       `INSERT INTO import_row_base (user_id, mfc_id, head_id, kind, count, fields, import_number)
        SELECT $1, r.mfc_id, r.head_id, r.kind, r.count, r.fields, $2
@@ -181,19 +312,18 @@ export async function saveBases(tx: SqlClient, userId: string, importNumber: num
       [
         userId,
         importNumber,
-        bases.rows.map((r) => r.id),
-        bases.rows.map((r) => r.head),
-        bases.rows.map((r) => r.kind),
-        bases.rows.map((r) => r.count),
-        bases.rows.map((r) => JSON.stringify(r.fields)),
+        rows.map((r) => r.id),
+        rows.map((r) => r.head),
+        rows.map((r) => r.kind),
+        rows.map((r) => r.count),
+        rows.map((r) => JSON.stringify(r.fields)),
       ],
     );
   }
   if (bases.rowsGone.length > 0) {
     await tx.query('DELETE FROM import_row_base WHERE user_id = $1 AND mfc_id = ANY($2::text[])', [userId, bases.rowsGone]);
   }
-  if (bases.copies.size > 0) {
-    const copies = [...bases.copies];
+  for (const copies of batches([...bases.copies], SAVE_BATCH)) {
     await tx.query(
       `INSERT INTO import_copy_base (user_id, occ_id, head_id, kind, import_removed)
        SELECT $1, c.occ_id, c.head_id, c.kind, c.removed FROM unnest($2::uuid[], $3::uuid[], $4::text[], $5::boolean[]) AS c(occ_id, head_id, kind, removed)
@@ -204,12 +334,12 @@ export async function saveBases(tx: SqlClient, userId: string, importNumber: num
   if (bases.copiesGone !== undefined && bases.copiesGone.length > 0) {
     await tx.query('DELETE FROM import_copy_base WHERE user_id = $1 AND occ_id = ANY($2::uuid[])', [userId, bases.copiesGone]);
   }
-  if (bases.fields.length > 0) {
+  for (const fields of batches(bases.fields, SAVE_BATCH)) {
     await tx.query(
       `INSERT INTO import_field_base (user_id, head_id, field, value)
        SELECT $1, f.head_id, f.field, f.value FROM unnest($2::uuid[], $3::text[], $4::jsonb[]) AS f(head_id, field, value)
        ON CONFLICT (user_id, head_id, field) DO UPDATE SET value = EXCLUDED.value`,
-      [userId, bases.fields.map((f) => f.head), bases.fields.map((f) => f.field), bases.fields.map((f) => JSON.stringify(f.value))],
+      [userId, fields.map((f) => f.head), fields.map((f) => f.field), fields.map((f) => JSON.stringify(f.value))],
     );
   }
   for (const item of bases.items.set) {
@@ -243,11 +373,13 @@ export async function saveKept(tx: SqlClient, userId: string, add: ReadonlyMap<s
 /** The latest export's rows, which the full discrepancy report compares the collection with. */
 export async function saveExportRows(tx: SqlClient, userId: string, rows: readonly Row[]): Promise<void> {
   await tx.query('DELETE FROM import_export_row WHERE user_id = $1', [userId]);
-  await tx.query(
-    `INSERT INTO import_export_row (user_id, mfc_id, head_id, kind, count)
-     SELECT $1, r.mfc_id, r.head_id, r.kind, r.count FROM unnest($2::text[], $3::uuid[], $4::text[], $5::int[]) AS r(mfc_id, head_id, kind, count)`,
-    [userId, rows.map((r) => r.id), rows.map((r) => r.head), rows.map((r) => r.kind), rows.map((r) => r.count)],
-  );
+  for (const some of batches(rows, SAVE_BATCH)) {
+    await tx.query(
+      `INSERT INTO import_export_row (user_id, mfc_id, head_id, kind, count)
+       SELECT $1, r.mfc_id, r.head_id, r.kind, r.count FROM unnest($2::text[], $3::uuid[], $4::text[], $5::int[]) AS r(mfc_id, head_id, kind, count)`,
+      [userId, some.map((r) => r.id), some.map((r) => r.head), some.map((r) => r.kind), some.map((r) => r.count)],
+    );
+  }
 }
 
 /** StatusResponse.pending_review: the figure items awaiting an answer and the edits held for review. */
