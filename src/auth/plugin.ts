@@ -265,7 +265,7 @@ export function registerAuth(app: FastifyInstance, options: AuthPluginOptions): 
       mode === 'enrolment'
         ? // The bootstrap: the key being enrolled is not in the device table
           // yet, so it vouches for itself. Every OTHER step of the chain still
-          // applies, so a leaked access token alone cannot enrol a key.
+          // applies, the token's own checks before this one.
           () => async () => ({ bound: true, deviceId: SELF_ASSERTED })
         : // cnf.jkt is PREFERRED when a future Authentik issues it, and ignored
           // (path B) when absent — binding.ts owns that choice.

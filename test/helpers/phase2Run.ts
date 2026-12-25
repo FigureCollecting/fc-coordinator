@@ -61,7 +61,7 @@ export async function startRunEnv(): Promise<RunEnv> {
   const provider: FakeOidcProvider = await startFakeOidcProvider({
     clientId: CLIENT_ID,
     mintAccessToken: () => issuer!.mint({ sub: userId }),
-    mintIdToken: () => issuer!.mint({ sub: userId, preferred_username: 'phase2-test' }),
+    mintIdToken: () => issuer!.mintIdToken({ sub: userId, preferred_username: 'phase2-test' }),
   });
   issuer = await makeIssuer({ issuer: provider.issuer, audience: CLIENT_ID });
 

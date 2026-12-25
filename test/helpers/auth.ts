@@ -94,8 +94,35 @@ export interface TestIssuer {
   issuer: string;
   audience: string;
   kid: string;
-  mint(claims?: Record<string, unknown>, options?: { expiresIn?: string; kid?: string; issuer?: string; audience?: string }): Promise<string>;
+  /**
+   * An access token as Authentik 2026.8.7 mints one. `claims` go over the usual ones; one given as undefined
+   * is left out.
+   */
+  mint(claims?: Record<string, unknown>, options?: MintOptions): Promise<string>;
+  /** The ID token of the same sign-in: the same signer, header, issuer and audience, without azp, scope and uid. */
+  mintIdToken(claims?: Record<string, unknown>, options?: MintOptions): Promise<string>;
 }
+
+export interface MintOptions {
+  expiresIn?: string;
+  kid?: string;
+  issuer?: string;
+  audience?: string | string[];
+}
+
+/** What both kinds carry beside iss, aud, sub, iat and exp (names recorded from 2026.8.7, values made up). */
+const signInClaims = (): Record<string, unknown> => ({
+  acr: 'goauthentik.io/providers/oauth2/default',
+  amr: ['pwd', 'mfa'],
+  auth_time: Math.floor(Date.now() / 1000) - 60,
+  given_name: 'Test',
+  jti: randomUUID(),
+  name: 'Test Person',
+  nickname: 'test',
+  nonce: 'a-nonce',
+  preferred_username: 'test',
+  sid: createHash('sha256').update('a session').digest('hex'),
+});
 
 /** An in-memory OIDC issuer: RS256 like Authentik's default provider. */
 export async function makeIssuer(options: { issuer?: string; audience?: string; kid?: string } = {}): Promise<TestIssuer> {
@@ -106,23 +133,26 @@ export async function makeIssuer(options: { issuer?: string; audience?: string; 
   const publicJwk = { ...(await exportJWK(publicKey)), kid, alg: 'RS256', use: 'sig' };
   const jwksBody: JSONWebKeySet = { keys: [publicJwk] };
 
+  const sign = (claims: Record<string, unknown>, opts: MintOptions): Promise<string> =>
+    new SignJWT(claims)
+      .setProtectedHeader({ alg: 'RS256', kid: opts.kid ?? kid, typ: 'JWT' })
+      // Same key, another issuer: one Authentik provider signs for every host it answers on.
+      .setIssuer(opts.issuer ?? issuer)
+      .setAudience(opts.audience ?? audience)
+      .setSubject((claims['sub'] as string) ?? randomUUID())
+      .setIssuedAt()
+      .setExpirationTime(opts.expiresIn ?? '5m')
+      .sign(privateKey);
+
   return {
     jwks: createLocalJWKSet(jwksBody),
     jwksBody,
     issuer,
     audience,
     kid,
-    async mint(claims = {}, opts = {}) {
-      return new SignJWT({ ...claims })
-        .setProtectedHeader({ alg: 'RS256', kid: opts.kid ?? kid })
-        // Same key, another issuer: one Authentik provider signs for every host it answers on.
-        .setIssuer(opts.issuer ?? issuer)
-        .setAudience(opts.audience ?? audience)
-        .setSubject((claims['sub'] as string) ?? randomUUID())
-        .setIssuedAt()
-        .setExpirationTime(opts.expiresIn ?? '5m')
-        .sign(privateKey);
-    },
+    mint: (claims = {}, opts = {}) =>
+      sign({ ...signInClaims(), azp: audience, scope: 'openid profile email offline_access', uid: randomUUID(), ...claims }, opts),
+    mintIdToken: (claims = {}, opts = {}) => sign({ ...signInClaims(), ...claims }, opts),
   };
 }
 

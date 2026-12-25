@@ -4,7 +4,7 @@ import * as http from 'node:http';
 import { createAccessTokenVerifier, createJwksFor, createRemoteJwks } from './oidc.js';
 import { resolveAuthConfig } from './config.js';
 import { resolveIdpPath } from '../entitlements/index.js';
-import { TEST_AUDIENCE, TEST_ISSUER, makeIssuer, serveJwks } from '../../test/helpers/auth.js';
+import { TEST_AUDIENCE, TEST_ISSUER, makeIssuer, serveJwks, type MintOptions } from '../../test/helpers/auth.js';
 import { startFakeAuthentik } from '../../test/helpers/fakeAuthentik.js';
 import Fastify from 'fastify';
 
@@ -155,6 +155,84 @@ describe('createAccessTokenVerifier', () => {
     });
   });
 
+  describe('the token\'s client and scope', () => {
+    const CLIENT = TEST_AUDIENCE;
+    const reasonOf = async (claims: Record<string, unknown>, options: MintOptions = {}) => {
+      const { issuer, verify } = await verifier();
+      const result = await verify(await issuer.mint({ sub: SUBJECT, ...claims }, options));
+      return result.ok ? 'accepted' : result.reason;
+    };
+
+    it('refuses the ID token of the same sign-in', async () => {
+      const { issuer, verify } = await verifier();
+      expect(await verify(await issuer.mintIdToken({ sub: SUBJECT }))).toEqual({ ok: false, reason: 'wrong_client' });
+    });
+
+    it('refuses it by its scope alone where it names our client, as other issuers\' do', async () => {
+      const { issuer, verify } = await verifier();
+      expect(await verify(await issuer.mintIdToken({ sub: SUBJECT, azp: CLIENT }))).toEqual({ ok: false, reason: 'wrong_scope' });
+    });
+
+    it.each([
+      ['none', undefined],
+      ['another client', 'another-client'],
+      ['ours with a suffix', `${CLIENT}x`],
+      ['ours in upper case', CLIENT.toUpperCase()],
+      ['a list holding ours', [CLIENT]],
+      ['an empty text', ''],
+    ])('refuses the client: %s', async (_label, azp) => {
+      expect(await reasonOf({ azp })).toBe('wrong_client');
+    });
+
+    it.each([
+      ['none', undefined],
+      ['an empty text', ''],
+      ['without openid', 'profile email offline_access'],
+      ['a longer word that starts with it', 'openidx profile'],
+      ['a longer word that ends with it', 'profile xopenid'],
+      ['in upper case', 'OPENID'],
+      ['a list holding it', ['openid', 'profile']],
+    ])('refuses the scope: %s', async (_label, scope) => {
+      expect(await reasonOf({ scope })).toBe('wrong_scope');
+    });
+
+    it.each([
+      ['auth_time', undefined],
+      ['auth_time', '1700000000'],
+      ['auth_time', null],
+    ])('refuses %s given as %j', async (claim, value) => {
+      expect(await reasonOf({ [claim]: value })).toBe('missing_claim');
+    });
+
+    it.each(['exp', 'iat'])('refuses a token without %s', async (claim) => {
+      const { privateKey, publicKey } = await generateKeyPair('RS256');
+      const claims: Record<string, unknown> = {
+        iss: TEST_ISSUER, aud: CLIENT, sub: SUBJECT, azp: CLIENT, scope: 'openid', auth_time: 1_700_000_000,
+        iat: Math.floor(Date.now() / 1000), exp: Math.floor(Date.now() / 1000) + 300,
+      };
+      const verify = createAccessTokenVerifier({ jwks: async () => publicKey, issuer: TEST_ISSUER, audience: CLIENT, algorithms: ['RS256'] });
+      const sign = (body: Record<string, unknown>) => new SignJWT(body).setProtectedHeader({ alg: 'RS256' }).sign(privateKey);
+      expect(await verify(await sign(claims))).toMatchObject({ ok: true });
+      expect(await verify(await sign({ ...claims, [claim]: undefined }))).toEqual({ ok: false, reason: 'missing_claim' });
+    });
+
+    it('refuses a token for us and for somebody else', async () => {
+      expect(await reasonOf({}, { audience: [CLIENT, 'another-client'] })).toBe('several_audiences');
+      expect(await reasonOf({}, { audience: ['another-client', CLIENT] })).toBe('several_audiences');
+    });
+
+    it.each<[string, Record<string, unknown>, MintOptions?]>([
+      ['no more claims than the check needs', { sid: undefined, amr: undefined, nonce: undefined, uid: undefined, acr: undefined, jti: undefined, name: undefined }],
+      ['openid alone', { scope: 'openid' }],
+      ['openid as the last word', { scope: 'email profile openid' }],
+      ['one audience, written as a list', {}, { audience: [CLIENT] }],
+      ['a sign-in 29 days ago, renewed', { auth_time: Math.floor(Date.now() / 1000) - 29 * 86_400 }],
+      ['the claims a later unit adds', { signin_ok: false, signin_not_before: 1_700_000_000 }],
+    ])('accepts %s', async (_label, claims, options) => {
+      expect(await reasonOf(claims, options)).toBe('accepted');
+    });
+  });
+
   it('rejects an issuer mismatch as a distinct reason when the key still resolves', async () => {
     const issuer = await makeIssuer({ issuer: 'https://other.test.invalid/' });
     const verify = createAccessTokenVerifier({
@@ -263,7 +341,7 @@ describe('createRemoteJwks', () => {
 
     const rotated = await generateKeyPair('RS256', { extractable: true });
     body.keys.push({ ...(await exportJWK(rotated.publicKey)), kid: 'kid-2', alg: 'RS256', use: 'sig' });
-    const rotatedToken = await new SignJWT({})
+    const rotatedToken = await new SignJWT({ azp: first.audience, scope: 'openid', auth_time: Math.floor(Date.now() / 1000) })
       .setProtectedHeader({ alg: 'RS256', kid: 'kid-2' })
       .setIssuer(first.issuer)
       .setAudience(first.audience)

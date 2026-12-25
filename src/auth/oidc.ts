@@ -3,8 +3,8 @@
 //
 // This service holds NO credential material. Authentik proves WHO; the DPoP
 // device key (dpop.ts) proves WHICH DEVICE. All this module does is verify the
-// access token's signature against the issuer's JWKS and pin issuer, audience
-// and algorithm.
+// access token's signature against the issuer's JWKS, pin issuer, audience
+// and algorithm, and check the client and scope it was minted for (formFault).
 //
 // THE SUBJECT IS A UUID, ALWAYS. `app_user.id` IS the Authentik uuid (§B.1),
 // which is also the entitlement `sub` and the OpenFGA subject. Authentik will
@@ -50,7 +50,11 @@ export type AccessTokenFailure =
   | 'wrong_audience'
   | 'expired'
   | 'not_yet_valid'
-  | 'subject_not_uuid';
+  | 'subject_not_uuid'
+  | 'wrong_client'
+  | 'wrong_scope'
+  | 'several_audiences'
+  | 'missing_claim';
 
 export type AccessTokenResult =
   | { ok: true; token: VerifiedAccessToken }
@@ -233,6 +237,24 @@ function classify(error: unknown): AccessTokenFailure {
   return 'bad_signature';
 }
 
+/**
+ * What an access token of our sign-in carries beside a good signature, issuer and audience, or the
+ * reason it does not. Authentik (read in 2026.8.7, providers/oauth2/id_token.py to_access_token, and
+ * recorded from it) puts the client in `azp` and the granted scopes in `scope`, at the sign-in and at
+ * every renewal; the header's `typ` is JWT on whatever it signs, so it is not looked at. `sid`, `amr`
+ * and `nonce` may be missing from a good token and are not asked for. Repeat the recording at every
+ * upgrade of the sign-in server.
+ */
+function formFault(payload: Record<string, unknown>, client: string): AccessTokenFailure | undefined {
+  if (payload['azp'] !== client) return 'wrong_client';
+  const scope = payload['scope'];
+  if (typeof scope !== 'string' || !scope.split(' ').includes('openid')) return 'wrong_scope';
+  const aud = payload['aud'];
+  if (Array.isArray(aud) && aud.length !== 1) return 'several_audiences';
+  if (['exp', 'iat', 'auth_time'].some((claim) => typeof payload[claim] !== 'number')) return 'missing_claim';
+  return undefined;
+}
+
 export type AccessTokenVerifier = (token: string) => Promise<AccessTokenResult>;
 
 export function createAccessTokenVerifier(options: AccessTokenVerifierOptions): AccessTokenVerifier {
@@ -253,6 +275,10 @@ export function createAccessTokenVerifier(options: AccessTokenVerifierOptions): 
     if (typeof sub !== 'string' || !UUID.test(sub)) {
       return { ok: false, reason: 'subject_not_uuid' };
     }
+
+    // Authentik's `aud` is the client id, so the audience names our client too.
+    const fault = formFault(payload, options.audience);
+    if (fault !== undefined) return { ok: false, reason: fault };
 
     const cnf = payload['cnf'];
     const cnfJkt =
