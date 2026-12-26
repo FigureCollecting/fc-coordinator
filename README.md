@@ -376,6 +376,7 @@ way that only shows up as an accepted token that should have been refused.
 | `DPOP_JTI_MAX_ENTRIES` | `100000` | hard cap on the in-memory replay window |
 | `DPOP_REQUIRE_NONCE` | `true` | whether a proof must carry a nonce |
 | `DEVICE_CACHE_TTL_SECONDS` | `5` | in-process cache of the device binding |
+| `SIGN_IN_CHECK` | `log` | the check of the sign-in behind a token (below): `off`, `log` or `enforce`. Any other value stops the start. The boot line names it as `sign_in_check` |
 
 **Two issuers: image first, then the setting.** A version that knows only one
 issuer reads a comma-separated pair as one string that matches no token, and
@@ -393,6 +394,45 @@ The `jti` replay window's TTL is **derived**, not configured: it is always
 `DPOP_PROOF_MAX_AGE_SECONDS + DPOP_CLOCK_SKEW_SECONDS`. Letting an operator set
 it independently invites a configuration where an evicted `jti` still names a
 proof the `iat` check would accept.
+
+**The sign-in behind the token** (`src/auth/signIn.ts`). A token is good by its
+signature until it expires; this check asks whether the sign-in it came from
+still stands. The sign-in server's mapping writes `signin_ok` and
+`signin_not_before` (whole seconds) into every token, at each renewal too. The
+service keeps the newest `signin_not_before` per account and every ended sign-in
+(`auth_time`), so a later or older token cannot undo either. With `enforce`:
+
+| Outcome | Log code | Answer |
+|---|---|---|
+| signed more than 5 minutes ago, 15 on the routes in `OWN_READING` | `too_old` | 401 `invalid_token`, as for any token that is not accepted: renew it |
+| ended by the app's call, by the server's verdict now or earlier, or signed in before the floor | `ended_call`, `verdict_false`, `ended_verdict`, `before_floor` | the same 401 and challenge, body `{"error":"signin_ended"}`: only a new sign-in helps |
+| a claim missing or of a wrong form; the server's clock over a minute ahead; its keys or our database unreachable | `claims_missing`, `clock_ahead`, `keys_unavailable`, `store_unavailable` | 503 `{"error":"signin_unconfirmed"}` without a challenge: keep the sign-in and try again |
+
+A NEW device key also needs a sign-in made at most 10 minutes ago (`auth_time`,
+which a renewal does not change): the person adds it, not a renewal. Later
+it is the 401 `signin_ended` with the code `signin_not_fresh`, and nothing is
+stored; the sign-in itself goes on, and a key that is already there is answered
+as ever.
+
+The check waits at most 2 seconds for our database, a free connection of the
+pool included; after that it is `store_unavailable`. So `log` can delay a
+request by up to 2 seconds when long transactions hold the whole pool.
+
+`log` keeps the same facts and refuses only `ended_call`; every other outcome is
+one info line with `signin_check`. `off` reads and refuses nothing. A refusal is
+a warn line with `auth_outcome`. A check that took 250 ms or more, one that was
+given up included, is an info line of its own with the event `signin.slow` and
+`duration_ms`; it changes no answer.
+
+`POST /auth/session/end` ends the caller's sign-in with every copy of its
+tokens; it works with an old token and while there is no answer, and in every
+setting it is kept. `POST /auth/session/end-earlier` with `{"authTime": <seconds>}`
+does the same for an earlier sign-in of the same account, for a sign-out made
+offline; a later time than the caller's own is 400 `invalid_auth_time`, and the
+21st sign-in reported by one sign-in 429 `too_many_reported`. Both answer 200
+`{"ended":true,"current":<it was the caller's own>}`, or 503 when it could not
+be kept. Unreadable signing keys are logged once when it begins
+(`signin.keys_unavailable`) and once when it ends (`signin.keys_readable`).
 
 **Routes.** `POST /auth/devices` enrols the key that signed the proof (first
 sign-in) and is idempotent; `POST /auth/devices/:deviceId/revoke` sets
@@ -546,6 +586,8 @@ re-run).
 | `0008_mask_store_revocation.sql` | MASK-G: a store's cut-out revocation is one `display_restriction` row, held to one shape by a CHECK: rule `mask-store:<site key>`, level `source`, the site key in the spine's grammar `^[a-z0-9]+(-[a-z0-9]+)*$`, scope `no_mask` (written by `scripts/mask-store.sh`) |
 | `0009_late_edit_indexes.sql` | No transaction (built `CONCURRENTLY`). The late-edit path's indexes: `feed_event (user_id, facet_key, seq)`, `feed_event (user_id, seq) WHERE opens_txn`, and `(user_id, head_id)` on `import_row_base`, `import_kept_copy` and `import_copy_base`. Two STORED generated columns on `facet_state`, `occ_head` and `occ_origin` (what `figureOccs` compares), each with a partial index, so a score or status edit stays HOT. The database's session limits: `idle_in_transaction_session_timeout` 120 s, `statement_timeout` 30 s |
 | `0010_account_pref_retention.sql` | `erase_replaced_account_pref(user, key, seq)`, SECURITY DEFINER, executable by the app role only: it empties the named `pref/theme`, `pref/case` or `pref/recents` feed event of that user only if it is a live value below the one in force (contract 0.9.0 RETENTION). The app role still has no UPDATE or DELETE on `feed_event` |
+
+`0015_sign_in_end.sql` adds two tables and touches no other: `sign_in_floor` (the second before which every sign-in of an account has ended; it only moves forward) and `sign_in_ended` (one row per ended sign-in, kept for good). The app role may delete from neither. Run it before the version that reads it: with the tables missing, `enforce` pauses every request, and `log` lets them through with a `store_unavailable` line each.
 
 ### A store asks for its cut-outs to be removed (MASK-G)
 

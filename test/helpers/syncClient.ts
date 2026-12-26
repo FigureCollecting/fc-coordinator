@@ -35,6 +35,7 @@ import { buildApp } from '../../src/app.js';
 import { resolveAuthConfig } from '../../src/auth/config.js';
 import { createAccessTokenVerifier } from '../../src/auth/oidc.js';
 import { createDeviceStore } from '../../src/auth/plugin.js';
+import { createSignInStore } from '../../src/db/signIns.js';
 import { productionConnectOptions, type ConnectOptions } from '../../src/connect/register.js';
 import type { LogSink } from '../../src/platform/logger.js';
 import type { KeyedSerialiser } from '../../src/sync/serialise.js';
@@ -79,6 +80,7 @@ export async function startSyncApp(
     auth: {
       config,
       devices: createDeviceStore(db),
+      signIns: createSignInStore(db),
       verifyAccessToken: createAccessTokenVerifier({
         jwks: issuer.jwks,
         issuer: issuer.issuer,

@@ -23,6 +23,12 @@ describe('resolveAuthConfig', () => {
     expect(config.jwksUri.href).toBe(COMPLETE.OIDC_JWKS_URI);
   });
 
+  it('SIGN_IN_CHECK is log unless set, and a value it does not know stops the start', () => {
+    const mode = (value?: string) => resolveAuthConfig({ ...COMPLETE, ...(value === undefined ? {} : { SIGN_IN_CHECK: value }) }).signInCheck;
+    expect([mode(), mode(''), mode(' '), mode('log'), mode('off'), mode(' enforce\n')]).toEqual(['log', 'log', 'log', 'log', 'off', 'enforce']);
+    for (const bad of ['Enforce', 'true', 'on', 'log-only', 'enforced']) expect(() => mode(bad), bad).toThrow(/SIGN_IN_CHECK must be one of off, log, enforce/);
+  });
+
   describe('OIDC_ISSUER: one or two exact issuers', () => {
     const OLD = 'https://auth.mindsignals1.com/application/o/fc-coordinator/';
     const NEW = 'https://login.figurecollecting.com/application/o/fc-coordinator/';

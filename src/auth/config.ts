@@ -46,6 +46,7 @@
 // ============================================================================
 
 import { idpPathsDisagree, resolveIdpPath, type IdpPath } from '../entitlements/index.js';
+import { SIGN_IN_CHECK_MODES, type SignInCheckMode } from './signIn.js';
 
 export type Env = Record<string, string | undefined>;
 
@@ -83,6 +84,8 @@ export interface AuthConfig {
   jtiTtlMs: number;
   deviceCacheTtlMs: number;
   requireNonce: boolean;
+  /** What the check of the sign-in behind a token does with its result: signIn.ts. */
+  signInCheck: SignInCheckMode;
 }
 
 function required(env: Env, key: string): string {
@@ -127,6 +130,15 @@ function boolean(env: Env, key: string, fallback: boolean): boolean {
   if (raw.trim() === 'true') return true;
   if (raw.trim() === 'false') return false;
   throw new Error(`${key} must be 'true' or 'false', got '${raw}'`);
+}
+
+/** SIGN_IN_CHECK. A misspelt value stops the start: read as anything else, it would switch the check off unseen. */
+function signInCheckMode(env: Env): SignInCheckMode {
+  const raw = env['SIGN_IN_CHECK']?.trim() ?? '';
+  if (raw === '') return 'log';
+  const mode = SIGN_IN_CHECK_MODES.find((known) => known === raw);
+  if (mode === undefined) throw new Error(`SIGN_IN_CHECK must be one of ${SIGN_IN_CHECK_MODES.join(', ')}, got '${raw}'`);
+  return mode;
 }
 
 /**
@@ -272,5 +284,6 @@ export function resolveAuthConfig(env: Env = process.env): AuthConfig {
     jtiTtlMs: (proofMaxAgeSeconds + clockSkewSeconds) * 1000 + 1000,
     deviceCacheTtlMs: positiveNumber(env, 'DEVICE_CACHE_TTL_SECONDS', 5) * 1000,
     requireNonce: boolean(env, 'DPOP_REQUIRE_NONCE', true),
+    signInCheck: signInCheckMode(env),
   };
 }

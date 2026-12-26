@@ -47,6 +47,7 @@ import {
   makeDeviceKey,
   makeIssuer,
   makeProof,
+  memorySignIns,
   TEST_ORIGIN,
   type DeviceKey,
   type TestIssuer,
@@ -78,6 +79,7 @@ function memoryDevices(): DeviceStore {
       const row = rows.find((r) => r.userId === userId && r.jkt === jkt);
       return row ? { deviceId: row.deviceId, jkt: row.jkt } : undefined;
     },
+    findEnrolled: async () => undefined,
     enroll: async (input): Promise<EnrolledDevice> => {
       const existing = rows.find((r) => r.userId === input.userId && r.jkt === input.jkt);
       if (existing) {
@@ -136,6 +138,7 @@ async function start(routePrefix: string): Promise<Harness> {
     auth: {
       config,
       devices: memoryDevices(),
+      signIns: memorySignIns(),
       verifyAccessToken: createAccessTokenVerifier({
         jwks: issuer.jwks,
         issuer: issuer.issuer,

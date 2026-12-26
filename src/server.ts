@@ -20,6 +20,7 @@
 //      (all REQUIRED, no defaults — see auth/config.ts for why; OIDC_ISSUER
 //      takes one issuer, or two separated by a comma) plus the
 //      optional DPOP_* and DEVICE_CACHE_TTL_SECONDS tuning knobs,
+//      SIGN_IN_CHECK off | log | enforce (default log; auth/signIn.ts),
 //      IDP_PUBLIC_HOST, REQUIRED only when an IdP URL names the in-cluster
 //      Authentik mirror: it is the public authority every such request
 //      presents in Host and X-Forwarded-Host, because Authentik derives the
@@ -50,6 +51,7 @@ import { createAccessTokenVerifier, createJwksFor } from './auth/oidc.js';
 import { createDeviceStore } from './auth/plugin.js';
 import { productionConnectOptions } from './connect/register.js';
 import { createServicePools, describeTarget } from './db/pool.js';
+import { createSignInStore } from './db/signIns.js';
 import { dispatchPerHour } from './import/demand-close.js';
 import { startDemandTopup, topupEveryMs } from './import/demand-topup.js';
 import { startTelemetry } from './platform/telemetry.js';
@@ -82,6 +84,7 @@ const app = buildApp({
   auth: {
     config: authConfig,
     devices: createDeviceStore(pool),
+    signIns: createSignInStore(pool),
     verifyAccessToken: createAccessTokenVerifier({
       // ONE CALL, AND IT IS TESTED WHERE IT LIVES. The URL and the headers it
       // must be fetched with travel together in `jwksPath`, so this file
@@ -134,6 +137,8 @@ app.log.info(
     idp: authConfig.jwksPath.description,
     // The exact `iss` values an access token may carry: public URLs, no secret.
     oidc_issuers: authConfig.issuers.join(','),
+    // Whether the check of the sign-in behind a token refuses (SIGN_IN_CHECK).
+    sign_in_check: authConfig.signInCheck,
   },
   'coordinator starting',
 );

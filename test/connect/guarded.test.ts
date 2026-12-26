@@ -51,6 +51,7 @@ import {
   makeDeviceKey,
   makeIssuer,
   makeProof,
+  memorySignIns,
   TEST_ORIGIN,
   type DeviceKey,
   type TestIssuer,
@@ -83,6 +84,7 @@ function memoryDevices(): DeviceStore {
       const row = rows.find((r) => r.userId === userId && r.jkt === jkt && r.revokedAt === null);
       return row ? { deviceId: row.deviceId, jkt: row.jkt } : undefined;
     },
+    findEnrolled: async () => undefined,
     enroll: async (input): Promise<EnrolledDevice> => {
       const existing = rows.find(
         (r) => r.userId === input.userId && r.jkt === input.jkt && r.revokedAt === null,
@@ -148,6 +150,7 @@ async function start(options: { allow: boolean; catalog?: boolean } = { allow: t
     auth: {
       config,
       devices: memoryDevices(),
+      signIns: memorySignIns(),
       verifyAccessToken: createAccessTokenVerifier({
         jwks: issuer.jwks,
         issuer: issuer.issuer,

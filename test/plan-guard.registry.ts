@@ -25,7 +25,15 @@ export const REGISTRY: GuardEntry[] = [
   write('devices.ensureAppUser.insert', /^INSERT INTO app_user \(id\) VALUES \(\$1\) ON CONFLICT \(id\) DO NOTHING RETURNING id$/),
   read('devices.ensureAppUser.read', /^SELECT deleted_at FROM app_user WHERE id = \$1$/),
   write('devices.enrollDevice.insert', /^INSERT INTO device \(id, user_id, label, jkt, jwk\) VALUES/),
+  read('devices.findEnrolledDevice', /^SELECT id, enrolled_at FROM device WHERE user_id = \$1 AND jkt = \$2 AND revoked_at IS NULL$/),
   read('devices.findLiveDevice', /^SELECT d\.id, d\.jkt FROM device d JOIN app_user u ON u\.id = d\.user_id WHERE d\.user_id = \$1 AND d\.jkt = \$2/),
+
+  // ── the sign-in behind a token (src/db/signIns.ts): one read per request, two primary-key probes ──
+  read('signIns.read', /^SELECT \(SELECT not_before FROM sign_in_floor WHERE account_id = \$1\) AS floor, \(SELECT by_call FROM sign_in_ended WHERE account_id = \$1 AND auth_time = \$2\) AS by_call$/),
+  write('signIns.raiseFloor', /^INSERT INTO sign_in_floor AS f \(account_id, not_before\) VALUES/),
+  write('signIns.end', /^INSERT INTO sign_in_ended AS e \(account_id, auth_time, by_call\) VALUES/),
+  // Rare (a sign-out made offline): counts the reporter's rows among that account's, by the key's first column.
+  write('signIns.endEarlier', /^INSERT INTO sign_in_ended AS e \(account_id, auth_time, by_call, reported_by\) SELECT/),
 
   // ── sync (src/sync/store.ts) ────────────────────────────────────────────────────────────────
   read('store.readFacet', /^SELECT facet_key, version, op, payload FROM facet_state WHERE user_id = \$1 AND facet_key = \$2( FOR UPDATE)?$/),

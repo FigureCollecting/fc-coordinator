@@ -10,7 +10,7 @@ import { createAccessTokenVerifier } from '../src/auth/oidc.js';
 import type { DeviceStore } from '../src/auth/plugin.js';
 import { productionConnectOptions } from '../src/connect/register.js';
 import type { SyncPool } from '../src/sync/store.js';
-import { TEST_ORIGIN, makeDeviceKey, makeIssuer, makeProof, type DeviceKey, type TestIssuer } from './helpers/auth.js';
+import { TEST_ORIGIN, makeDeviceKey, makeIssuer, makeProof, memorySignIns, type DeviceKey, type TestIssuer } from './helpers/auth.js';
 
 const OLD = 'https://auth.mindsignals1.com/application/o/fc-coordinator/';
 const NEW = 'https://login.figurecollecting.com/application/o/fc-coordinator/';
@@ -47,6 +47,7 @@ beforeEach(async () => {
       const deviceId = enrolled.get(`${userId}|${jkt}`);
       return deviceId === undefined ? undefined : { deviceId, jkt };
     },
+    findEnrolled: async () => undefined,
     enroll: async ({ userId, jkt }) => {
       table.push('enroll');
       const deviceId = randomUUID();
@@ -68,6 +69,7 @@ beforeEach(async () => {
     auth: {
       config,
       devices,
+      signIns: memorySignIns(),
       verifyAccessToken: createAccessTokenVerifier({
         jwks: issuer.jwks,
         issuer: config.issuers,
@@ -130,12 +132,14 @@ describe('every route but /healthz', () => {
       expect(routes.some((r) => r.url.includes(part)), part).toBe(true);
     }
     const wrong: string[] = [];
+    let signIn = 0;
     for (const route of routes) {
       const url = route.url.replace(/:[A-Za-z]+/g, ID);
       table.length = 0;
       const refused = await send(await issuer.mintIdToken({ sub: SUB }), key, route.method, url);
       if (refused.statusCode !== 401 || table.length > 0) wrong.push(`${route.method} ${url} let it in: ${refused.statusCode} ${table.join()}`);
-      const taken = await send(await issuer.mint({ sub: SUB }), key, route.method, url);
+      // A sign-in of its own for each: one of the routes ends the sign-in it is called with.
+      const taken = await send(await issuer.mint({ sub: SUB, auth_time: 1_700_000_000 + (signIn += 1) }), key, route.method, url);
       if (taken.statusCode === 401) wrong.push(`${route.method} ${url} refused the access token`);
     }
     expect(wrong).toEqual([]);
@@ -154,6 +158,9 @@ describe('what a refusal says', () => {
     const token = await issuer.mint({ sub: SUB, email: 'planted@example.invalid', ...claims });
     const res = await send(token, key);
     expect(answer(res)).toEqual(bad);
+    // With a nonce, or the app's next call would be refused for having none.
+    expect(res.headers['dpop-nonce']).toMatch(/.+/);
+    expect(JSON.stringify(res.headers)).not.toContain(reason);
     expect(outcomes()).toEqual([reason]);
     const log = lines.join('\n');
     for (const value of [token, token.split('.')[1]!, SUB, 'planted@example.invalid', 'another-client', 'offline_access', 'Test Person', 'a-nonce']) {
