@@ -12,7 +12,7 @@ import type { DeviceStore } from '../../src/auth/plugin.js';
 import { productionConnectOptions, type ConnectOptions } from '../../src/connect/register.js';
 import type { LogSink } from '../../src/platform/logger.js';
 import type { SyncPool } from '../../src/sync/store.js';
-import { makeDeviceKey, makeIssuer, makeProof, TEST_ORIGIN, type DeviceKey, type TestIssuer } from './auth.js';
+import { makeDeviceKey, makeIssuer, makeProof, memorySignIns, TEST_ORIGIN,type DeviceKey, type TestIssuer } from './auth.js';
 
 export const SUBMIT_PATH = '/coordinator.v1.ReportService/Submit';
 
@@ -25,6 +25,7 @@ export function memoryDevices(): DeviceStore {
       const row = rows.find((r) => r.userId === userId && r.jkt === jkt);
       return row ? { deviceId: row.deviceId, jkt: row.jkt } : undefined;
     },
+    findEnrolled: async () => undefined,
     enroll: async (input): Promise<EnrolledDevice> => {
       const existing = rows.find((r) => r.userId === input.userId && r.jkt === input.jkt);
       if (existing) return { deviceId: existing.deviceId, jkt: existing.jkt, enrolledAt: new Date(), created: false };
@@ -68,6 +69,7 @@ export async function startReportApp(logSink: LogSink, connect: Partial<ConnectO
     auth: {
       config,
       devices: memoryDevices(),
+      signIns: memorySignIns(),
       verifyAccessToken: createAccessTokenVerifier({
         jwks: issuer.jwks,
         issuer: issuer.issuer,

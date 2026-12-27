@@ -103,7 +103,57 @@ export interface TestIssuer {
   mintIdToken(claims?: Record<string, unknown>, options?: MintOptions): Promise<string>;
 }
 
+/** The two claims the sign-in server's own mapping adds: the sign-in still stands, and the stamp it stands against. */
+export const standing = (claims: Record<string, unknown> = {}): Record<string, unknown> => ({ signin_ok: true, signin_not_before: 0, ...claims });
+
+/** SignInStore in memory, with every call by name in `calls`, and `down` to make it fail. */
+export function memorySignIns() {
+  const floors = new Map<string, number>();
+  const ended = new Map<string, 'call' | 'verdict'>();
+  const state = {
+    floors,
+    ended,
+    calls: [] as string[],
+    down: false,
+    async read(accountId: string, authTime: number) {
+      state.reach('read');
+      return { floor: floors.get(accountId) ?? 0, ended: ended.get(`${accountId}|${authTime}`) };
+    },
+    async raiseFloor(accountId: string, notBefore: number) {
+      state.reach('raiseFloor');
+      floors.set(accountId, Math.max(notBefore, floors.get(accountId) ?? 0));
+    },
+    async end(accountId: string, authTime: number, by: 'call' | 'verdict') {
+      state.reach('end');
+      const key = `${accountId}|${authTime}`;
+      ended.set(key, by === 'call' ? 'call' : (ended.get(key) ?? 'verdict'));
+    },
+    /** Reports per reporting sign-in, 20 at most. */
+    reports: new Map<string, number>(),
+    async endEarlier(accountId: string, authTime: number, reportedBy: number) {
+      state.reach('endEarlier');
+      const [key, reporter] = [`${accountId}|${authTime}`, `${accountId}|${reportedBy}`];
+      if (!ended.has(key)) {
+        const used = state.reports.get(reporter) ?? 0;
+        if (used >= 20) return false;
+        state.reports.set(reporter, used + 1);
+      }
+      ended.set(key, 'call');
+      return true;
+    },
+    reach(call: string) {
+      state.calls.push(call);
+      if (state.down) throw new Error('the database is unreachable');
+    },
+  };
+  return state;
+}
+
 export interface MintOptions {
+  /** Seconds before now the token was signed (negative: ahead of now). Default 0. */
+  age?: number;
+  /** No `exp` at all. */
+  noExpiry?: boolean;
   expiresIn?: string;
   kid?: string;
   issuer?: string;
@@ -133,16 +183,16 @@ export async function makeIssuer(options: { issuer?: string; audience?: string; 
   const publicJwk = { ...(await exportJWK(publicKey)), kid, alg: 'RS256', use: 'sig' };
   const jwksBody: JSONWebKeySet = { keys: [publicJwk] };
 
-  const sign = (claims: Record<string, unknown>, opts: MintOptions): Promise<string> =>
-    new SignJWT(claims)
+  const sign = async (claims: Record<string, unknown>, opts: MintOptions): Promise<string> => {
+    const jwt = new SignJWT(claims)
       .setProtectedHeader({ alg: 'RS256', kid: opts.kid ?? kid, typ: 'JWT' })
       // Same key, another issuer: one Authentik provider signs for every host it answers on.
       .setIssuer(opts.issuer ?? issuer)
       .setAudience(opts.audience ?? audience)
       .setSubject((claims['sub'] as string) ?? randomUUID())
-      .setIssuedAt()
-      .setExpirationTime(opts.expiresIn ?? '5m')
-      .sign(privateKey);
+      .setIssuedAt(Math.floor(Date.now() / 1000) - (opts.age ?? 0));
+    return (opts.noExpiry === true ? jwt : jwt.setExpirationTime(opts.expiresIn ?? '5m')).sign(privateKey);
+  };
 
   return {
     jwks: createLocalJWKSet(jwksBody),

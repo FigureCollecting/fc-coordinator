@@ -39,12 +39,14 @@ import { verifyDpopProof, type BindingOutcome, type DpopOutcome } from './dpop.j
 import { createBindingResolver, type BindingResolver } from './binding.js';
 import { createNonceEpoch, type NonceEpoch } from './nonce.js';
 import { createJtiWindow, type JtiWindow } from './replay.js';
-import { registerAuthRoutes } from './routes.js';
+import { registerAuthRoutes, unconfirmed } from './routes.js';
 import type { AuthConfig } from './config.js';
-import type { AccessTokenVerifier, VerifiedAccessToken } from './oidc.js';
+import type { AccessTokenResult, AccessTokenVerifier, VerifiedAccessToken } from './oidc.js';
+import { createSignInCheck, tellIfSlow, type SignInStore } from './signIn.js';
 import {
   ensureAppUser,
   enrollDevice,
+  findEnrolledDevice,
   findLiveDevice,
   revokeDevice,
   type AppUserState,
@@ -75,6 +77,8 @@ export interface RegisteredRoute {
 export interface DeviceStore {
   ensureAppUser(userId: string): Promise<AppUserState>;
   findLiveDevice(userId: string, jkt: string): Promise<LiveDevice | undefined>;
+  /** The live key as `enroll` answers one that is there already; writes nothing. */
+  findEnrolled(userId: string, jkt: string): Promise<EnrolledDevice | undefined>;
   enroll(input: EnrolDeviceInput): Promise<EnrolledDevice>;
   revoke(input: { userId: string; deviceId: string }): Promise<RevokedDevice | undefined>;
 }
@@ -83,6 +87,7 @@ export function createDeviceStore(db: SqlClient): DeviceStore {
   return {
     ensureAppUser: (userId) => ensureAppUser(db, userId),
     findLiveDevice: (userId, jkt) => findLiveDevice(db, userId, jkt),
+    findEnrolled: (userId, jkt) => findEnrolledDevice(db, userId, jkt),
     enroll: (input) => enrollDevice(db, input),
     revoke: (input) => revokeDevice(db, input),
   };
@@ -91,6 +96,8 @@ export function createDeviceStore(db: SqlClient): DeviceStore {
 export interface AuthPluginOptions {
   config: AuthConfig;
   devices: DeviceStore;
+  /** The floors and the ended sign-ins. Required, so that no caller can leave the check out by accident. */
+  signIns: SignInStore;
   /** Injected so tests need no Authentik and no network. */
   verifyAccessToken: AccessTokenVerifier;
   /**
@@ -108,6 +115,7 @@ export interface AuthRuntime {
   bindings: BindingResolver;
   config: AuthConfig;
   devices: DeviceStore;
+  signIns: SignInStore;
   verifyAccessToken: AccessTokenVerifier;
   /** Every route the enforcement hook covers. The protected-set registry. */
   routes: RegisteredRoute[];
@@ -117,8 +125,15 @@ declare module 'fastify' {
   interface FastifyContextConfig {
     /** Omit for `guarded`. Only an explicit value can weaken a route. */
     auth?: RouteAuthMode;
+    /**
+     * The call that ends the caller's own sign-in, and nothing else: it is not asked whether that sign-in still
+     * stands. It can only take away, and signing out must work while the answer is missing or the token is old.
+     */
+    endsOwnSignIn?: true;
   }
   interface FastifyRequest {
+    /** The time of the sign-in behind the verified token. Never logged. */
+    signInTime: number | null;
     /**
      * The verified proof, for the enrolment route alone: it needs the PUBLIC
      * JWK the signature just proved possession of, which must never be re-read
@@ -139,6 +154,7 @@ function challenge(
   error: 'invalid_token' | 'invalid_dpop_proof' | 'use_dpop_nonce',
   description: string,
   algorithms: string[],
+  body: string = error,
 ): FastifyReply {
   // RFC 9449 §7.1. `error_description` is a FIXED string per outcome: it must
   // never echo anything the caller sent, and never name which check failed in
@@ -147,7 +163,7 @@ function challenge(
     'WWW-Authenticate',
     `DPoP error="${error}", error_description="${description}", algs="${algorithms.join(' ')}"`,
   );
-  return reply.code(401).send({ error });
+  return reply.code(401).send({ error: body });
 }
 
 const DESCRIPTIONS = {
@@ -158,6 +174,8 @@ const DESCRIPTIONS = {
 
 export function registerAuth(app: FastifyInstance, options: AuthPluginOptions): AuthRuntime {
   const { config } = options;
+  const routePrefix = options.routePrefix ?? '';
+  const checkSignIn = createSignInCheck({ mode: config.signInCheck, store: options.signIns });
 
   const runtime: AuthRuntime = {
     // No clock is injected HERE on purpose: every time-dependent rule lives in
@@ -173,12 +191,14 @@ export function registerAuth(app: FastifyInstance, options: AuthPluginOptions): 
     }),
     config,
     devices: options.devices,
+    signIns: options.signIns,
     verifyAccessToken: options.verifyAccessToken,
     routes: [],
   };
 
   app.decorateRequest(CALLER_IDENTITY_DECORATOR, null);
   app.decorateRequest('dpopProof', null);
+  app.decorateRequest('signInTime', null);
   app.decorate('auth', runtime);
 
   // The protected-set registry. onRoute fires for every route added AFTER this
@@ -195,6 +215,26 @@ export function registerAuth(app: FastifyInstance, options: AuthPluginOptions): 
       });
     }
   });
+
+  /**
+   * ONLY A NEW SIGN-IN HELPS. The challenge of any token that is not accepted: an app of any build renews, and signs in
+   * again if that does not help. The body tells a newer app at once that renewing will not.
+   */
+  const refuseEnded = (reply: FastifyReply): FastifyReply =>
+    challenge(reply, 'invalid_token', DESCRIPTIONS.invalid_token, config.dpopAlgorithms, 'signin_ended');
+
+  /**
+   * ONE LINE when the signing keys cannot be read and one when they can again, not one per request: every request
+   * fails meanwhile. A bad signature says nothing about the keys, since a malformed token is one without any key.
+   */
+  let keysReadable = true;
+  const noteKeys = (request: FastifyRequest, verified: AccessTokenResult): void => {
+    const reason = verified.ok ? undefined : verified.reason;
+    if (reason === 'bad_signature' || keysReadable === (reason !== 'keys_unavailable')) return;
+    keysReadable = !keysReadable;
+    if (keysReadable) request.log.info({ event: 'signin.keys_readable' }, 'the signing keys can be read again');
+    else request.log.warn({ event: 'signin.keys_unavailable', auth_outcome: 'keys_unavailable' }, 'the signing keys cannot be read');
+  };
 
   /**
    * Steps shared by the guard and by enrolment. Returns the verified subject
@@ -220,11 +260,33 @@ export function registerAuth(app: FastifyInstance, options: AuthPluginOptions): 
     }
 
     const verified = await runtime.verifyAccessToken(accessToken);
+    noteKeys(request, verified);
     if (!verified.ok) {
-      request.log.warn({ auth_outcome: verified.reason }, 'rejected access token');
-      challenge(reply, 'invalid_token', DESCRIPTIONS.invalid_token, config.dpopAlgorithms);
+      if (verified.reason !== 'keys_unavailable') request.log.warn({ auth_outcome: verified.reason }, 'rejected access token');
+      if (verified.reason === 'keys_unavailable' && config.signInCheck === 'enforce') unconfirmed(reply);
+      else challenge(reply, 'invalid_token', DESCRIPTIONS.invalid_token, config.dpopAlgorithms);
       return undefined;
     }
+
+    // BEFORE the proof and the device, and here rather than in either mode's own part: adding a device skips the
+    // device table, and an ended sign-in must not get a new key.
+    const route = request.routeOptions;
+    if (route.config?.endsOwnSignIn !== true) {
+      const path = route.url?.startsWith(routePrefix) === true ? route.url.slice(routePrefix.length) : undefined;
+      const fault = await tellIfSlow(
+        () => checkSignIn(verified.token, path),
+        (ms) => request.log.info({ event: 'signin.slow', duration_ms: ms }, 'the sign-in was read slowly'),
+      );
+      if (fault?.refuse === true) {
+        request.log.warn({ auth_outcome: fault.code }, 'rejected sign-in');
+        if (fault.answer === 'paused') unconfirmed(reply);
+        else if (fault.answer === 'ended') refuseEnded(reply);
+        else challenge(reply, 'invalid_token', DESCRIPTIONS.invalid_token, config.dpopAlgorithms);
+        return undefined;
+      }
+      if (fault !== undefined) request.log.info({ signin_check: fault.code }, 'sign-in would be refused');
+    }
+    request.signInTime = verified.token.authTime;
 
     const outcome = await verifyDpopProof({
       proof: request.headers['dpop'],
@@ -286,7 +348,7 @@ export function registerAuth(app: FastifyInstance, options: AuthPluginOptions): 
 
   app.addHook('onRequest', enforce);
 
-  registerAuthRoutes(app, { runtime, prefix: options.routePrefix ?? '' });
+  registerAuthRoutes(app, { runtime, prefix: routePrefix, refuseEnded });
 
   return runtime;
 }

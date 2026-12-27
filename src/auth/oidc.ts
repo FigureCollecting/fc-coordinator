@@ -42,10 +42,19 @@ export interface VerifiedAccessToken {
   /** RFC 9449 confirmation thumbprint, when a future IdP binds the token. */
   cnfJkt?: string;
   expiresAt?: number;
+  /** `auth_time`: when the person signed in. A renewal keeps it. */
+  authTime: number;
+  /** `iat`: when this token was signed. */
+  issuedAt: number;
+  /** `signin_ok` and `signin_not_before` as they came, or undefined: signIn.ts judges their form. */
+  signInOk: unknown;
+  signInNotBefore: unknown;
 }
 
 export type AccessTokenFailure =
   | 'bad_signature'
+  /** The issuer's keys could not be read, so nothing is known about the token. */
+  | 'keys_unavailable'
   | 'wrong_issuer'
   | 'wrong_audience'
   | 'expired'
@@ -225,8 +234,29 @@ export function createJwksFor(
   return createRemoteJwks(path.url, { ...options, headers: path.headers });
 }
 
+/**
+ * What a key resolver throws about the TOKEN's header. Anything else it throws is about reading the keys: an
+ * algorithm that is not on the allowlist is refused before the resolver is asked.
+ */
+const TOKEN_KEY_ERRORS = new Set(['ERR_JWKS_NO_MATCHING_KEY', 'ERR_JWKS_MULTIPLE_MATCHING_KEYS']);
+
+class KeysUnavailable extends Error {}
+
+/** The resolver, with "the keys could not be read" told apart from "no key fits this token". */
+function tellingUnavailable(jwks: JWTVerifyGetKey): JWTVerifyGetKey {
+  return async (header, token) => {
+    try {
+      return await jwks(header, token);
+    } catch (error) {
+      if (TOKEN_KEY_ERRORS.has(String((error as { code?: unknown } | null)?.code))) throw error;
+      throw new KeysUnavailable('the signing keys could not be read', { cause: error });
+    }
+  };
+}
+
 /** Map jose's error taxonomy onto our reasons. Never surfaced to the client. */
 function classify(error: unknown): AccessTokenFailure {
+  if (error instanceof KeysUnavailable) return 'keys_unavailable';
   const claim = (error as { claim?: unknown }).claim;
   const code = (error as { code?: unknown }).code;
   if (code === 'ERR_JWT_EXPIRED') return 'expired';
@@ -258,10 +288,11 @@ function formFault(payload: Record<string, unknown>, client: string): AccessToke
 export type AccessTokenVerifier = (token: string) => Promise<AccessTokenResult>;
 
 export function createAccessTokenVerifier(options: AccessTokenVerifierOptions): AccessTokenVerifier {
+  const jwks = tellingUnavailable(options.jwks);
   return async (token) => {
     let payload: Record<string, unknown>;
     try {
-      ({ payload } = await jwtVerify(token, options.jwks, {
+      ({ payload } = await jwtVerify(token, jwks, {
         issuer: options.issuer,
         audience: options.audience,
         algorithms: options.algorithms,
@@ -292,6 +323,11 @@ export function createAccessTokenVerifier(options: AccessTokenVerifierOptions): 
         sub,
         ...(cnfJkt !== undefined ? { cnfJkt } : {}),
         ...(typeof payload['exp'] === 'number' ? { expiresAt: payload['exp'] } : {}),
+        // Numbers: formFault refused the token otherwise.
+        authTime: payload['auth_time'] as number,
+        issuedAt: payload['iat'] as number,
+        signInOk: payload['signin_ok'],
+        signInNotBefore: payload['signin_not_before'],
       },
     };
   };

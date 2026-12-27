@@ -11,6 +11,7 @@ import {
   makeDeviceKey,
   makeIssuer,
   makeProof,
+  memorySignIns,
   type DeviceKey,
   type TestIssuer,
 } from '../../test/helpers/auth.js';
@@ -42,6 +43,7 @@ function memoryStore() {
       const row = devices.find((d) => d.userId === userId && d.jkt === jkt && d.revokedAt === null);
       return row ? { deviceId: row.id, jkt } : undefined;
     },
+    findEnrolled: async () => undefined,
     async enroll(input): Promise<EnrolledDevice> {
       const live = devices.find((d) => d.userId === input.userId && d.jkt === input.jkt && d.revokedAt === null);
       if (live) return { deviceId: live.id, jkt: input.jkt, enrolledAt: live.enrolledAt, created: false };
@@ -103,6 +105,7 @@ async function harness(
   const runtime = registerAuth(app, {
     config,
     devices: store.store,
+    signIns: memorySignIns(),
     verifyAccessToken: createAccessTokenVerifier({
       jwks: issuer.jwks,
       issuer: config.issuers,
@@ -678,6 +681,7 @@ describe('ROUTE ENUMERATION — every route on the real app is accounted for', (
       auth: {
         config,
         devices: store.store,
+        signIns: memorySignIns(),
         verifyAccessToken: createAccessTokenVerifier({
           jwks: issuer.jwks,
           issuer: issuer.issuer,

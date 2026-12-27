@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { PostgreSqlContainer, type StartedPostgreSqlContainer } from '@testcontainers/postgresql';
 import pg from 'pg';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { ensureAppUser, enrollDevice, findLiveDevice, publicJwkParams, revokeDevice } from './devices.js';
+import { ensureAppUser, enrollDevice, findEnrolledDevice, findLiveDevice, publicJwkParams, revokeDevice } from './devices.js';
 import { createDeviceStore } from '../auth/plugin.js';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -114,6 +114,19 @@ describe('device queries', () => {
       expect(again.deviceId).toBe(first.deviceId);
       const { rows } = await pool.query('SELECT count(*)::int AS n FROM device');
       expect(rows[0].n).toBe(1);
+    });
+
+    it('is found by findEnrolledDevice while it is live, for its own user only, and nothing is written', async () => {
+      const [userId, other] = [randomUUID(), randomUUID()];
+      expect(await findEnrolledDevice(pool, userId, 'thumb-1')).toBeUndefined();
+      expect((await pool.query('SELECT count(*)::int AS n FROM app_user')).rows[0].n).toBe(0);
+      await ensureAppUser(pool, userId);
+      const first = await enrollDevice(pool, { userId, jkt: 'thumb-1', jwk: JWK });
+      expect(await findEnrolledDevice(pool, userId, 'thumb-1')).toEqual({ ...first, created: false });
+      expect(await findEnrolledDevice(pool, other, 'thumb-1')).toBeUndefined();
+      expect(await findEnrolledDevice(pool, userId, 'thumb-2')).toBeUndefined();
+      await revokeDevice(pool, { userId, deviceId: first.deviceId });
+      expect(await findEnrolledDevice(pool, userId, 'thumb-1')).toBeUndefined();
     });
 
     it('lets the SAME thumbprint be re-enrolled after revocation, keeping the revoked row', async () => {

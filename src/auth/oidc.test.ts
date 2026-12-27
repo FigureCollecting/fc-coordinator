@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { SignJWT, exportJWK, generateKeyPair, type JSONWebKeySet } from 'jose';
+import { SignJWT, createLocalJWKSet, exportJWK, generateKeyPair, type JSONWebKeySet } from 'jose';
 import * as http from 'node:http';
 import { createAccessTokenVerifier, createJwksFor, createRemoteJwks } from './oidc.js';
 import { resolveAuthConfig } from './config.js';
@@ -189,6 +189,8 @@ describe('createAccessTokenVerifier', () => {
       ['an empty text', ''],
       ['without openid', 'profile email offline_access'],
       ['a longer word that starts with it', 'openidx profile'],
+      ['the word with something tied to it', 'openid-x profile'],
+      ['a list with commas', 'openid,profile'],
       ['a longer word that ends with it', 'profile xopenid'],
       ['in upper case', 'OPENID'],
       ['a list holding it', ['openid', 'profile']],
@@ -219,6 +221,7 @@ describe('createAccessTokenVerifier', () => {
     it('refuses a token for us and for somebody else', async () => {
       expect(await reasonOf({}, { audience: [CLIENT, 'another-client'] })).toBe('several_audiences');
       expect(await reasonOf({}, { audience: ['another-client', CLIENT] })).toBe('several_audiences');
+      expect(await reasonOf({}, { audience: [CLIENT, CLIENT] })).toBe('several_audiences');
     });
 
     it.each<[string, Record<string, unknown>, MintOptions?]>([
@@ -362,7 +365,55 @@ describe('createRemoteJwks', () => {
       audience: issuer.audience,
       algorithms: ['RS256'],
     });
-    expect((await verify(await issuer.mint({ sub: SUBJECT }))).ok).toBe(false);
+    const good = await issuer.mint({ sub: SUBJECT });
+    // Told apart from a bad signature: nothing is known about the token.
+    expect(await verify(good)).toEqual({ ok: false, reason: 'keys_unavailable' });
+    // What needs no key to be refused is not blamed on the keys.
+    expect(await verify('not-a-token')).toEqual({ ok: false, reason: 'bad_signature' });
+  });
+
+  it('blames the token, not the keys, for a key id or an algorithm the keys do not have', async () => {
+    const issuer = await makeIssuer();
+    const served = await serveJwks(issuer.jwksBody);
+    closers.push(() => served.close());
+    const verify = createAccessTokenVerifier({
+      jwks: createRemoteJwks(served.url, { cooldownMs: 60_000 }),
+      issuer: issuer.issuer,
+      audience: issuer.audience,
+      algorithms: ['RS256', 'ES256'],
+    });
+    expect((await verify(await issuer.mint({ sub: SUBJECT }))).ok).toBe(true);
+    expect(await verify(await issuer.mint({ sub: SUBJECT }, { kid: 'another-key' }))).toEqual({ ok: false, reason: 'bad_signature' });
+    const { privateKey } = await generateKeyPair('ES256');
+    const es = await new SignJWT({}).setProtectedHeader({ alg: 'ES256', kid: issuer.kid }).sign(privateKey);
+    expect(await verify(es)).toEqual({ ok: false, reason: 'bad_signature' });
+    const part = (value: object) => Buffer.from(JSON.stringify(value)).toString('base64url');
+    for (const alg of ['none', 'HS256', 'made-up']) {
+      expect(await verify(`${part({ alg, kid: issuer.kid })}.${part({ sub: SUBJECT })}.c2ln`), alg).toEqual({ ok: false, reason: 'bad_signature' });
+    }
+  });
+
+  it('blames the token when two keys fit it', async () => {
+    const issuer = await makeIssuer();
+    const [key] = issuer.jwksBody.keys;
+    const verify = createAccessTokenVerifier({
+      jwks: createLocalJWKSet({ keys: [{ ...key! }, { ...key! }] }),
+      issuer: issuer.issuer,
+      audience: issuer.audience,
+      algorithms: ['RS256'],
+    });
+    expect(await verify(await issuer.mint({ sub: SUBJECT }))).toEqual({ ok: false, reason: 'bad_signature' });
+  });
+
+  it('hands on the sign-in’s time, the token’s own and the two claims as they came', async () => {
+    const issuer = await makeIssuer();
+    const verify = createAccessTokenVerifier({ jwks: issuer.jwks, issuer: issuer.issuer, audience: issuer.audience, algorithms: ['RS256'] });
+    const before = Math.floor(Date.now() / 1000);
+    const result = await verify(await issuer.mint({ sub: SUBJECT, auth_time: 1_700_000_000, signin_ok: 'text', signin_not_before: false }));
+    expect(result).toMatchObject({ ok: true, token: { authTime: 1_700_000_000, signInOk: 'text', signInNotBefore: false } });
+    expect(result.ok && result.token.issuedAt).toBeGreaterThanOrEqual(before);
+    const bare = await verify(await issuer.mint({ sub: SUBJECT }));
+    expect(bare.ok && [bare.token.signInOk, bare.token.signInNotBefore]).toEqual([undefined, undefined]);
   });
 });
 

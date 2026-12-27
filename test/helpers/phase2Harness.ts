@@ -11,9 +11,10 @@ import { resolveAuthConfig } from '../../src/auth/config.js';
 import { createAccessTokenVerifier } from '../../src/auth/oidc.js';
 import type { DeviceStore } from '../../src/auth/plugin.js';
 import type { AppUserState, EnrolledDevice, LiveDevice, RevokedDevice } from '../../src/db/devices.js';
+import { createSignInStore } from '../../src/db/signIns.js';
 import { SpineReadClient } from '../../src/spine/spineReadClient.js';
 import type { HttpRequest, HttpResponse, Transport } from '../../scripts/phase2-client/transport.js';
-import type { TestIssuer } from './auth.js';
+import { memorySignIns, type TestIssuer } from './auth.js';
 
 export const CLIENT_ID = 'fc-coordinator';
 
@@ -51,6 +52,7 @@ export function buildCoordinator(options: CoordinatorOptions): FastifyInstance {
     auth: {
       config,
       devices: options.devices,
+      signIns: options.sync !== undefined ? createSignInStore(options.sync) : memorySignIns(),
       verifyAccessToken: createAccessTokenVerifier({
         jwks: options.issuer.jwks,
         issuer: options.issuer.issuer,
@@ -75,6 +77,7 @@ export function memoryDevices(): DeviceStore {
       const row = rows.find((r) => r.userId === userId && r.jkt === jkt && r.revokedAt === null);
       return row ? { deviceId: row.deviceId, jkt: row.jkt } : undefined;
     },
+    findEnrolled: async () => undefined,
     enroll: async (input): Promise<EnrolledDevice> => {
       const existing = rows.find((r) => r.userId === input.userId && r.jkt === input.jkt && r.revokedAt === null);
       if (existing) return { deviceId: existing.deviceId, jkt: existing.jkt, enrolledAt: new Date(), created: false };

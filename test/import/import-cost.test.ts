@@ -579,20 +579,34 @@ describe('one import a member at a time', () => {
     const before = asked;
     const first = a.importMfcExport({ csvText: list(1, 3), exportDate: DATE });
     while (asked === before) await new Promise((r) => setTimeout(r, 5));
-    let connected = 0;
-    const count = (): void => void (connected += 1);
-    // The refusal needs the caller's device, which the edge reads; the import itself takes no connection.
-    db.app.on('acquire', count);
-    const second = await other.importMfcExport({ csvText: list(1, 3), exportDate: DATE });
-    db.app.off('acquire', count);
-    expect(second).toMatchObject({ ok: false, code: 'unavailable' });
-    expect(second.ok ? '' : second.message).toBe('an import of yours is still running: retry once it is done');
-    expect(connected).toBeLessThanOrEqual(1);
-    expect(asked).toBe(before + 1);
-    // Another member's waits for its turn, and is not refused.
-    const theirs = someone.importMfcExport({ csvText: list(1, 2), exportDate: DATE });
-    hold = undefined;
-    release();
+    let [taken, now, most] = [0, 0, 0];
+    const take = (): void => {
+      taken += 1;
+      now += 1;
+      most = Math.max(most, now);
+    };
+    const giveBack = (): void => void (now -= 1);
+    const read = vi.spyOn(db.app, 'query');
+    db.app.on('acquire', take).on('release', giveBack);
+    let theirs: ReturnType<SyncCaller['importMfcExport']>;
+    try {
+      const second = await other.importMfcExport({ csvText: list(1, 3), exportDate: DATE });
+      expect(second).toMatchObject({ ok: false, code: 'unavailable' });
+      expect(second.ok ? '' : second.message).toBe('an import of yours is still running: retry once it is done');
+      // The refusal needs the caller's sign-in and device, which the edge reads one after the other; the import itself
+      // takes no connection. So many imports of one member hold no more of them than as many other requests.
+      expect(read.mock.calls.map(([text]) => /FROM (sign_in_floor|device) /.exec(String(text))?.[1])).toEqual(['sign_in_floor', 'device']);
+      expect({ taken, most }).toEqual({ taken: 2, most: 1 });
+      expect(asked).toBe(before + 1);
+      // Another member's waits for its turn, and is not refused.
+      theirs = someone.importMfcExport({ csvText: list(1, 2), exportDate: DATE });
+    } finally {
+      db.app.off('acquire', take).off('release', giveBack);
+      read.mockRestore();
+      // Also after a failure above: every later import would wait for it.
+      hold = undefined;
+      release();
+    }
     expect(ok(await first)).toMatchObject({ added: 3 });
     expect(ok(await theirs)).toMatchObject({ added: 2 });
     expect(ok(await other.importMfcExport({ csvText: list(1, 3), exportDate: DATE }))).toMatchObject({ unchanged: 3 });

@@ -84,6 +84,7 @@ describe('the process entrypoint', () => {
       .map((l) => JSON.parse(l) as Record<string, unknown>)
       .find((l) => l['msg'] === 'coordinator starting');
     expect(line?.['oidc_issuers']).toBe(configured);
+    expect(line?.['sign_in_check']).toBe('log');
 
     // An accepted token gets past the identity check to the nonce challenge; a refused one does not.
     // The enrolment route, because it is challenged before any device lookup.
@@ -128,7 +129,7 @@ describe('the process entrypoint', () => {
     }
   });
 
-  it('ends with code 0 on SIGTERM, after closing the connections of both pools', async () => {
+  it('sends nothing but its probe on the /healthz connection, and ends with code 0 on SIGTERM, after closing the connections of both pools', async () => {
     // Just enough of the Postgres protocol to connect and answer every statement with no rows.
     // A pool that is closed says Terminate ('X') on each connection; a process that just exits does not.
     const reply = (type: string, body = Buffer.alloc(0)): Buffer => {
@@ -141,8 +142,14 @@ describe('the process entrypoint', () => {
     const done = Buffer.concat([reply('C', Buffer.from('SELECT 0\0')), ready]);
     let opened = 0;
     let terminated = 0;
+    /** The statements of each connection, in the order the connections were opened. */
+    const statements: string[][] = [];
+    const sockets: Socket[] = [];
     const database = createTcpServer((socket) => {
       opened += 1;
+      sockets.push(socket);
+      const sent: string[] = [];
+      statements.push(sent);
       let started = false;
       let pending = Buffer.alloc(0);
       socket.on('error', () => {});
@@ -154,6 +161,9 @@ describe('the process entrypoint', () => {
           const size = at + pending.readInt32BE(at);
           if (pending.length < size) return;
           const type = started ? String.fromCharCode(pending[0]!) : 'startup';
+          // Query is the text; Parse is a name, then the text. Each ends with a zero byte.
+          const texts = pending.subarray(at + 4, size).toString('utf8').split('\0');
+          if (type === 'Q' || type === 'P') sent.push(texts[type === 'Q' ? 0 : 1]!);
           pending = pending.subarray(size);
           started = true;
           if (type === 'startup') socket.write(Buffer.concat([reply('R', Buffer.alloc(4)), ready]));
@@ -164,7 +174,11 @@ describe('the process entrypoint', () => {
       });
     });
     await new Promise<void>((resolve) => database.listen(0, '127.0.0.1', resolve));
-    closers.push(() => new Promise((resolve) => void database.close(() => resolve())));
+    closers.push(() => new Promise((resolve) => {
+      // A failed test leaves the server running: waiting for it to hang up would hide the failure for minutes.
+      for (const socket of sockets) socket.destroy();
+      database.close(() => resolve());
+    }));
     const issuer = await makeIssuer();
     const jwks = await serveJwks(issuer.jwksBody);
     closers.push(() => jwks.close());
@@ -191,6 +205,9 @@ describe('the process entrypoint', () => {
       });
     await enrol((await enrol()).headers.get('dpop-nonce')!);
     expect(opened, server.out()).toBe(2);
+    // The requests' stores are on the service's pool: the sign-ins, then the devices (which begin with the account).
+    expect(statements[0]).toEqual(['SELECT 1']);
+    expect(statements[1]!.join('\n')).toMatch(/sign_in_ended[\s\S]*INSERT INTO app_user /);
 
     expect(terminated).toBe(0);
     server.child.kill('SIGTERM');

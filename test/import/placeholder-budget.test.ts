@@ -441,8 +441,11 @@ describe('U3-5: the sweep v2 at scale', () => {
     }
     await db.admin.query("INSERT INTO import_demand_quota (user_id, day, released) VALUES ($1, '2031-05-01', 2000)", [userId]);
     for (let g = 1; g <= 100_000; g += 20) known.add(String(50_000_000 + g));
+    // Ids nobody here holds. Left empty, mfc_known is read by a seq scan once autovacuum has been there.
+    await db.admin.query('INSERT INTO mfc_known (mfc_id, head_id) SELECT (70000000 + g)::text, gen_random_uuid() FROM generate_series(1, 100000) g');
     await db.admin.query('ANALYZE mfc_demand');
     await db.admin.query('ANALYZE import_row_base');
+    await db.admin.query('VACUUM ANALYZE mfc_known');
 
     const at = now.toISOString();
     const knownIds = Array.from({ length: 2_000 }, (_, i) => String(50_000_000 + 1 + i * 20));

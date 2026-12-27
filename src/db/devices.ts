@@ -93,6 +93,16 @@ export async function findLiveDevice(
   return row ? { deviceId: row.id, jkt: row.jkt } : undefined;
 }
 
+/** The live row of a key that is already enrolled for this user, as enrollDevice answers one. Writes nothing. */
+export async function findEnrolledDevice(db: SqlClient, userId: string, jkt: string): Promise<EnrolledDevice | undefined> {
+  const { rows } = await db.query<{ id: string; enrolled_at: Date }>(
+    'SELECT id, enrolled_at FROM device WHERE user_id = $1 AND jkt = $2 AND revoked_at IS NULL',
+    [userId, jkt],
+  );
+  const row = rows[0];
+  return row ? { deviceId: row.id, jkt, enrolledAt: row.enrolled_at, created: false } : undefined;
+}
+
 export interface EnrolDeviceInput {
   userId: string;
   jkt: string;
@@ -117,12 +127,7 @@ export async function enrollDevice(db: SqlClient, input: EnrolDeviceInput): Prom
     return { deviceId: created.id, jkt: input.jkt, enrolledAt: created.enrolled_at, created: true };
   }
 
-  const existing = await db.query<{ id: string; enrolled_at: Date }>(
-    'SELECT id, enrolled_at FROM device WHERE user_id = $1 AND jkt = $2 AND revoked_at IS NULL',
-    [input.userId, input.jkt],
-  );
-  const row = existing.rows[0]!;
-  return { deviceId: row.id, jkt: input.jkt, enrolledAt: row.enrolled_at, created: false };
+  return (await findEnrolledDevice(db, input.userId, input.jkt))!;
 }
 
 export async function revokeDevice(
