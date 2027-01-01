@@ -50,6 +50,7 @@ npm start        # node dist/server.js
 | `OTEL_PROPAGATION_ALLOWLIST` | `*.svc.cluster.local,*.svc,localhost` | hosts an outbound `traceparent` may be sent to; any other host gets none |
 | `SPINE_READ_URL` | unset | ingest-server's **gRPC h2c** read listener, `READ_H2C_PORT` (e.g. `http://ingest-server.<ns>.svc.cluster.local:50062`); **unset means Compare and GetProducts answer `UNAVAILABLE`** and no transport is built. The HTTP/1.1 port `:50052` no longer works with this client |
 | `SPINE_READ_TIMEOUT_MS` | `10000` | per-call deadline on the mesh hop |
+| `SPINE_CURATION_URL` | unset | the spine's own **gRPC h2c** listener for corrections (`curation.v1`). **Unset means nobody is offered the correction**: `GetCapabilities` answers false and the other three calls `UNAVAILABLE`. Its deadlines are fixed in code and never come from `SPINE_READ_TIMEOUT_MS` |
 | `IMPORT_OCC_ID_KEY` | unset | the MFC import's occ-id key, 64 hex digits (32 bytes), held by the coordinator alone (import.proto OCCURRENCE IDS). **Unset means ImportMfcExport answers `UNAVAILABLE`**; any other value stops the process at boot without echoing it |
 | `MEDIA_PUBLIC_BASE_URL` | unset | public base of the derivative image path. **Unset means `GetProductImages` returns nothing** and asks no one; set, it must be `https` with no credentials and no `?` or `#`, in canonical URL form exactly as a URL parser writes it (e.g. lower-case host, no default port, no surrounding whitespace, no dot segments), with no encoded slash or backslash (`%2F`, `%5C`), or the process refuses to start without echoing the value. Trailing slashes are trimmed, as the spine trims its copy |
 | `MEDIA_IMAGE_TIERS` | off | `on` sends image tiers and mask tiers from `GetProductImages`. Unset, empty, whitespace-only or `off` sends none; images and masks are sent as before. Any other value stops the process at boot. Off until fc-mobile reads tiers: on makes an image list about 60 to 105 % bigger uncompressed and 130 to 235 % bigger gzipped (measured with 3 to 5 rungs per image, the 128 px rung included) |
@@ -920,6 +921,32 @@ de-duplication is per process: each id is kept 17 days in memory (at most 250,00
 dropped first), so a restart or a second pod may log one repeat a second time. No line carries the account, the device or any byte of a refused report.
 A binary body Connect cannot parse is answered `internal` ("parse binary: ...") by Connect
 itself, as on every service, before the handler runs.
+
+## `coordinator.v1` — CurationService (a corrected height)
+
+`src/curation/` serves fc-api-contract 0.13.0 `curation.proto`: a person who holds the right sets the
+height of a product for every user, or takes the last change back. The rules of a change are the
+spine's (`curation.v1`); the coordinator decides who may ask and what the app hears.
+
+The right is two OpenFGA questions, both an explicit yes: `member` of `app:figurecollecting` and
+`admin` of `app:fc-catalog`. They are asked on every call, before the body is read, and never through
+the grant cache, so a right taken away counts from the next call. A deny, an error, a timeout (5 s in
+all) or an unset `OPENFGA_MODEL_ID` is a no: `PERMISSION_DENIED` with one fixed text, and the spine is
+not called. The account id comes from the session and goes to the spine only.
+
+A change has 10 s, reading the height 5 s, and the card after a change 4 s: without it the answer is
+the record alone, because the change was made. The coordinator repeats nothing; the app does, with the
+same `request_id`. An error of the spine becomes the code of the contract with our own text. Only
+`UNAVAILABLE` with `TOO_MANY_CHANGES` (ErrorInfo, domain `figurecollecting.com`) says that a call wrote
+nothing, and it says so of that call alone.
+
+Every call writes one `curation.call` line: `operation`, `outcome`, `ms`, and where known `product`,
+`change` and `card`. `outcome` is `ok`, `denied` (with `right`: `no`, or `unknown` when the question
+was not answered), `refused`, `too_many`, `unknown` (the change may stand), `unconfigured`, or
+`misconfigured`: the spine refused this service, not the person. No line, span or error names them.
+One limit: with an unknown outcome `product` is the id that was asked for, so another person's account id
+sent in its place would stand there. A caller who leaves, or whose time limit passes, before the spine is
+asked gets `DEADLINE_EXCEEDED` and the line `refused`; nothing is changed for them.
 
 ## `coordinator.v1` — ImportService (WK-14a/14b: the MFC import and re-import)
 

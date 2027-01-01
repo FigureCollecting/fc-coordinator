@@ -30,7 +30,8 @@
 //      served under it, and the edge must NOT rewrite it away),
 //      SPINE_READ_URL (+ SPINE_READ_TIMEOUT_MS) for the mesh hop — gRPC over
 //      h2c to ingest-server's READ_H2C_PORT (:50062), never the HTTP/1.1
-//      :50052 — MEDIA_PUBLIC_BASE_URL (unset = no images), OPENFGA_* for
+//      :50052 — SPINE_CURATION_URL for the spine's listener for corrections
+//      (unset = nobody is offered one), MEDIA_PUBLIC_BASE_URL (unset = no images), OPENFGA_* for
 //      the entitlement Check and ENTITLEMENT_SIGNING_* for the mint — each of
 //      which, left unset, degrades to a redacted read rather than an outage,
 //      DEMAND_TOPUP_EVERY_MS (default 900000, 0 = off, else 60000 to

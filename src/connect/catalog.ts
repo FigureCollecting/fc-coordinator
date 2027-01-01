@@ -120,7 +120,6 @@ import { decideDisplay, PrimaryPromoter, type DisplayDecision, type ViewerContex
 import { NO_DISPLAY_RESTRICTIONS, type DisplayRestrictionSet, type DisplayRestrictionSource, type HeadResolver } from '../display/source.js';
 import { createHash } from 'node:crypto';
 import { create, toBinary } from '@bufbuild/protobuf';
-import { BinaryReader, BinaryWriter, WireType } from '@bufbuild/protobuf/wire';
 import {
   CardTextSchema,
   CatalogService,
@@ -158,6 +157,7 @@ import { unph } from '../import/placeholder.js';
 import { errorCause } from '../platform/errorCause.js';
 import type { SpinePage, SpineProductRef } from '../spine/spineReadClient.js';
 import type { SqlClient } from '../sync/store.js';
+import { hasErrorInfo, withErrorInfo } from './errorInfo.js';
 import { kCallerSubject } from './identity.js';
 import { priceHeadlineOf, type HeadlineFault, type OnHeadlineDropped } from './priceHeadline.js';
 
@@ -595,6 +595,7 @@ export function toProductCard(record: unknown, onHeadlineDropped?: OnHeadlineDro
     if (typeof gtin === 'string' && GTIN14.test(gtin) && !gtin14s.includes(gtin)) gtin14s.push(gtin);
   }
 
+  const heightMm = millimetres(display['heightMm']);
   return create(ProductCardSchema, {
     headId,
     requestedAs: refList(r['requestedAs']),
@@ -606,7 +607,9 @@ export function toProductCard(record: unknown, onHeadlineDropped?: OnHeadlineDro
     releaseYm: text('releaseYm'),
     gtin14s,
     contentLevel: contentLevelOf(r['attrs']),
-    heightMm: millimetres(display['heightMm']),
+    heightMm,
+    // True or not set, and never without a height (catalog.proto): only a JSON true is one.
+    ...(heightMm !== undefined && display['heightCorrected'] === true ? { heightCorrected: true } : {}),
     widthMm: millimetres(display['widthMm']),
     depthMm: millimetres(display['depthMm']),
     category: text('category'),
@@ -1172,32 +1175,6 @@ function longerThan(text: string, max: number): boolean {
   return false;
 }
 
-const ERROR_INFO_TYPE = 'google.rpc.ErrorInfo';
-
-/** google.rpc.ErrorInfo's reason (1) and domain (2), read by hand; null when the bytes do not decode. */
-function readErrorInfo(bytes: Uint8Array): { reason: string; domain: string } | null {
-  try {
-    const reader = new BinaryReader(bytes);
-    const info = { reason: '', domain: '' };
-    while (reader.pos < reader.len) {
-      const [field, wireType] = reader.tag();
-      if (field === 1) info.reason = reader.string();
-      else if (field === 2) info.domain = reader.string();
-      else reader.skip(wireType);
-    }
-    return info;
-  } catch {
-    return null;
-  }
-}
-
-const isStaleSearchToken = (err: ConnectError): boolean =>
-  err.details.some((detail) => {
-    if (!('type' in detail) || detail.type !== ERROR_INFO_TYPE) return false;
-    const info = readErrorInfo(detail.value);
-    return info?.reason === STALE_SEARCH_TOKEN.reason && info.domain === STALE_SEARCH_TOKEN.domain;
-  });
-
 /**
  * A spine failure on SearchProducts, as the client may see it. The stale-token
  * refusal keeps its (domain, reason) pair, rebuilt from the constant so none of
@@ -1207,20 +1184,10 @@ const isStaleSearchToken = (err: ConnectError): boolean =>
  */
 function relaySearch(err: unknown): ConnectError {
   if (err instanceof ConnectError && err.code === Code.InvalidArgument) {
-    if (!isStaleSearchToken(err)) {
+    if (!hasErrorInfo(err, STALE_SEARCH_TOKEN)) {
       return invalid('the spine refused the search request');
     }
-    const stale = invalid('the page_token is stale: restart the search from page one');
-    stale.details.push({
-      type: ERROR_INFO_TYPE,
-      value: new BinaryWriter()
-        .tag(1, WireType.LengthDelimited)
-        .string(STALE_SEARCH_TOKEN.reason)
-        .tag(2, WireType.LengthDelimited)
-        .string(STALE_SEARCH_TOKEN.domain)
-        .finish(),
-    });
-    return stale;
+    return withErrorInfo(invalid('the page_token is stale: restart the search from page one'), STALE_SEARCH_TOKEN);
   }
   return relay(err);
 }
