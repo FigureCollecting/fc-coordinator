@@ -2,6 +2,7 @@
 // (productionConnectOptions), OpenFGA and the spine as gRPC servers of their own. Nothing of the service
 // is mocked, so a call the spine must not see is counted where the spine would count it.
 import { randomUUID } from 'node:crypto';
+import * as http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { create, toBinary, toJson, type JsonValue } from '@bufbuild/protobuf';
 import { BinaryReader, BinaryWriter, WireType } from '@bufbuild/protobuf/wire';
@@ -128,6 +129,11 @@ const CHANGE = 'c4a1e000-1111-4222-8333-444455556666';
 const wish = (): Record<string, JsonValue> => ({ headId: HEAD, heightMm: 245, expectedState: STATE, requestId: randomUUID() });
 const undoWish = (): Record<string, JsonValue> => ({ headId: HEAD, changeId: CHANGE, expectedState: STATE, requestId: randomUUID() });
 const call = (method: string, body: unknown, who: ReportCaller = owner): Promise<LightMyRequestResponse> => who.send(JSON.stringify(body), {}, SERVICE + method);
+/** The app on a real socket, for a caller who leaves or dawdles. */
+const listening = async (): Promise<string> => {
+  if (!h.app.server.listening) await h.app.listen({ port: 0, host: '127.0.0.1' });
+  return `http://127.0.0.1:${(h.app.server.address() as AddressInfo).port}`;
+};
 const WISHES: ReadonlyArray<readonly [string, () => Record<string, JsonValue>]> = [
   ['GetHeight', () => ({ headId: HEAD })],
   ['SetHeight', wish],
@@ -562,11 +568,9 @@ describe('11 one line per call, and never the person', () => {
       await held;
       return heightRecord(c.request.headId, { changeId: CHANGE });
     };
-    await h.app.listen({ port: 0, host: '127.0.0.1' });
     const gone = new AbortController();
     const headers = await owner.signed(`${SERVICE}SetHeight`);
-    const port = (h.app.server.address() as AddressInfo).port;
-    const left = fetch(`http://127.0.0.1:${port}${SERVICE}SetHeight`, { method: 'POST', headers, body: JSON.stringify(wish()), signal: gone.signal }).catch((e: Error) => e.name);
+    const left = fetch(`${await listening()}${SERVICE}SetHeight`, { method: 'POST', headers, body: JSON.stringify(wish()), signal: gone.signal }).catch((e: Error) => e.name);
     await there;
     gone.abort();
     expect(await left).toBe('AbortError');
@@ -574,6 +578,66 @@ describe('11 one line per call, and never the person', () => {
     release();
     await vi.waitFor(() => expect(curationLines()).toHaveLength(1));
     expect(curationLines()[0]).toMatchObject({ outcome: 'ok', change: CHANGE, product: HEAD });
+  });
+
+  it('a caller who leaves while the right is asked: no change, and one line', async () => {
+    vi.stubEnv('OPENFGA_TIMEOUT_MS', '4000');
+    let release = (): void => {};
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    admin = () => ({ until: held, allowed: true });
+    const gone = new AbortController();
+    const headers = await owner.signed(`${SERVICE}SetHeight`);
+    const left = fetch(`${await listening()}${SERVICE}SetHeight`, { method: 'POST', headers, body: JSON.stringify(wish()), signal: gone.signal }).catch((e: Error) => e.name);
+    await vi.waitFor(() => expect(fga.calls).toHaveLength(2));
+    gone.abort();
+    expect(await left).toBe('AbortError');
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    release();
+    await vi.waitFor(() => expect(curationLines()).toHaveLength(1));
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(curationLines().map((l) => l['outcome'])).toEqual(['refused']);
+    expect(curation.calls).toHaveLength(0);
+  });
+
+  it('a time limit of the caller that ends while the body is on its way: DEADLINE_EXCEEDED, no change, one line', async () => {
+    const body = JSON.stringify(wish());
+    const headers = { ...(await owner.signed(`${SERVICE}SetHeight`)), 'connect-timeout-ms': '300', 'content-length': String(Buffer.byteLength(body)) };
+    const url = new URL(`${await listening()}${SERVICE}SetHeight`);
+    const answered = new Promise<{ status: number | undefined; code: unknown }>((resolve, reject) => {
+      const req = http.request(url, { method: 'POST', headers }, (res) => {
+        let text = '';
+        res.on('data', (chunk: Buffer) => { text += chunk.toString(); });
+        res.on('end', () => resolve({ status: res.statusCode, code: (JSON.parse(text) as { code?: unknown }).code }));
+      });
+      req.on('error', reject);
+      req.write(body.slice(0, 20));
+      setTimeout(() => req.end(body.slice(20)), 800);
+    });
+    expect((await answered).code).toBe('deadline_exceeded');
+    expect(curationLines().map((l) => l['outcome'])).toEqual(['refused']);
+    expect(curation.calls).toHaveLength(0);
+  });
+
+  it('a refusal names no product that was not found: somebody else’s account id may stand there', async () => {
+    const guest = await ReportCaller.enrol(h);
+    lines.length = 0;
+    for (const code of [Code.NotFound, Code.InvalidArgument]) {
+      answer = fail(spineError(code));
+      for (const [method, body] of WISHES) await call(method, { ...body(), headId: guest.userId });
+    }
+    expect(curationLines().map((l) => [l['outcome'], 'product' in l])).toEqual(Array.from({ length: 6 }, () => ['refused', false]));
+    expect(lines.join('\n')).not.toContain(guest.userId);
+    lines.length = 0;
+    answer = fail(spineError(Code.FailedPrecondition));
+    await call('SetHeight', wish());
+    expect(curationLines()[0]).toMatchObject({ outcome: 'refused', product: HEAD });
+  });
+
+  it('a change and its card ask for no stock right, whose audit line would name the person in this trace', async () => {
+    for (const [method, body] of WISHES.slice(1)) expect(JSON.parse((await call(method, body())).body)).toHaveProperty('card');
+    expect(fga.calls.map((c) => c.relation).filter((r) => r !== 'member' && r !== 'admin')).toEqual([]);
+    expect(lines.filter((l) => l.includes('entitlement.check'))).toEqual([]);
+    expect(spine.productCalls.map((c) => c.entitlementOutcome)).toEqual(['absent', 'absent']);
   });
 
   it('an unknown outcome names the product that was asked for, unless that is the account id', async () => {

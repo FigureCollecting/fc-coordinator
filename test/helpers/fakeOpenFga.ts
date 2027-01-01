@@ -50,6 +50,8 @@ export interface FgaReply {
   message?: string;
   allowed?: boolean;
   delayMs?: number;
+  /** Answer only once this has settled: the test says when. */
+  until?: Promise<void>;
   /**
    * Metadata to hang off the error. A ConnectError carries the response
    * headers and trailers, and `util.inspect` prints a Headers object's
@@ -108,6 +110,7 @@ export async function startFakeOpenFga(
           // a timer that outlives the test is a leak, and the client's deadline
           // is what this shape exists to exercise.
           if (answer.delayMs !== undefined) await never;
+          await answer.until;
           if (answer.code !== undefined) {
             throw new ConnectError(
               answer.message ?? 'fake openfga',

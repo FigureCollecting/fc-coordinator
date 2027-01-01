@@ -944,6 +944,9 @@ Every call writes one `curation.call` line: `operation`, `outcome`, `ms`, and wh
 `change` and `card`. `outcome` is `ok`, `denied` (with `right`: `no`, or `unknown` when the question
 was not answered), `refused`, `too_many`, `unknown` (the change may stand), `unconfigured`, or
 `misconfigured`: the spine refused this service, not the person. No line, span or error names them.
+One limit: with an unknown outcome `product` is the id that was asked for, so another person's account id
+sent in its place would stand there. A caller who leaves, or whose time limit passes, before the spine is
+asked gets `DEADLINE_EXCEEDED` and the line `refused`; nothing is changed for them.
 
 ## `coordinator.v1` — ImportService (WK-14a/14b: the MFC import and re-import)
 

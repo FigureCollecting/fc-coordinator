@@ -117,7 +117,11 @@ function toRecord(r: SpineRecord): HeightRecord {
   return create(HeightRecordSchema, { headId, origin: origin as number, state, undoChangeId, changeId, ...(heightMm === undefined ? {} : { heightMm }) });
 }
 
-/** An id for the line: uuid-shaped, and not the caller's own account id sent in the wrong field. */
+/**
+ * An id for the line: uuid-shaped, and not the caller's own account id sent in the wrong field.
+ * LIMIT: when the outcome is unknown the line names the id that was asked for, because that product may
+ * have been changed. Another person's account id sent as head_id would then stand there as a product.
+ */
 const lineId = (id: string, subject: string): string | undefined =>
   isEntitlementSubject(id) && id.toLowerCase() !== subject.toLowerCase() ? id.toLowerCase() : undefined;
 
@@ -144,6 +148,16 @@ export function createCurationRoutes(deps: CurationRoutesDeps): (router: Connect
   };
   const rightOf = (ctx: HandlerContext): Promise<CatalogAdminAnswer> => mayCorrectCatalog(subjectOf(ctx));
 
+  /**
+   * A caller who has left, or whose own time limit has passed, before the spine was asked: nothing is
+   * asked for them any more. Connect would still run the handler. Once the spine is asked, its answer counts.
+   */
+  const stillWanted = (ctx: HandlerContext, line: CallLine): void => {
+    if (!ctx.signal.aborted) return;
+    line.write('refused');
+    throw new ConnectError('the time of this call has ended: repeat with the same request_id', Code.DeadlineExceeded);
+  };
+
   const gate = async (ctx: HandlerContext): Promise<void> => {
     const line = lineOf(ctx.method.name as Operation);
     if (ctx.method.name !== CurationService.method.getCapabilities.name) {
@@ -154,6 +168,7 @@ export function createCurationRoutes(deps: CurationRoutesDeps): (router: Connect
         throw new ConnectError('this account may not correct sizes', Code.PermissionDenied);
       }
     }
+    stillWanted(ctx, line);
     ctx.values.set(kLine, line);
     // Connect ends the signal after its answer: with no handler begun, it has refused the body itself.
     // A caller who leaves ends it too, but a handler under way then still writes what became of the change.
@@ -166,6 +181,7 @@ export function createCurationRoutes(deps: CurationRoutesDeps): (router: Connect
   const begin = (ctx: HandlerContext): CallLine => {
     const line = ctx.values.get(kLine);
     if (line === null) throw new ConnectError('the right was not asked', Code.Internal);
+    stillWanted(ctx, line);
     line.begun = true;
     return line;
   };
@@ -186,7 +202,10 @@ export function createCurationRoutes(deps: CurationRoutesDeps): (router: Connect
     try {
       record = toRecord(await ask(deps.spineCuration, subject));
     } catch (err) {
-      return refuse(relay(err), lineId(request.headId, subject));
+      const heard = relay(err);
+      // These two do not say that the product was found: whatever id was sent, it is not called one.
+      const unfound = heard.error.code === Code.NotFound || heard.error.code === Code.InvalidArgument;
+      return refuse(heard, unfound ? undefined : lineId(request.headId, subject));
     }
     const card = withCard ? await cardOf(record.headId, request.headId) : null;
     const change = lineId(record.changeId, subject);
