@@ -31,6 +31,8 @@ const EXPECTED_FUNCTIONS = [
   'initOpenFgaTransport',
   // the identity rule, exported so a host can check its own source against it
   'isEntitlementSubject',
+  // the right to correct the catalogue: two questions, asked afresh every time
+  'mayCorrectCatalog',
   // the IdP transport rule. It governs the token endpoint AND the host's own
   // OIDC_JWKS_URI, so a host that copies this directory takes the rule with it
   // rather than writing a second, slightly different copy — which is exactly

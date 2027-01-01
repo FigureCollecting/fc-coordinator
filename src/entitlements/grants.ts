@@ -465,8 +465,19 @@ const num = (raw: string | undefined, fallback: number): number => {
   return Number.isFinite(value) && value > 0 ? value : fallback;
 };
 
+/** What one Check asks about a subject. */
+export interface Question {
+  relation: string;
+  object: string;
+  /**
+   * Leave the far side's text off the console line: it may quote the subject, and a caller whose
+   * lines must not name the person (./catalogAdmin.ts) sets this. The outcome still has the codes.
+   */
+  quiet?: true;
+}
+
 /** What one Check came back as. `errored` separates a sick dependency from a revoked user. */
-interface CheckOutcome {
+export interface CheckOutcome {
   allowed: boolean;
   errored: boolean;
   /** Present when the call was attempted, so `unavailable` is distinguishable from `unauthenticated`. */
@@ -512,8 +523,11 @@ interface CheckOutcome {
  * identity provider, which is measured in test/entitlements/mint-storm.test.ts.
  *
  * THE REST ENDPOINT IS REFUSED, NOT IGNORED. See the OPENFGA_API_URL branch.
+ *
+ * NO CACHE HERE, AND THE CALLER CHECKS THE SUBJECT'S SHAPE: grantsForSubject
+ * adds both for the stock right, ./catalogAdmin.ts asks afresh every time.
  */
-async function check(subject: string, env: NodeJS.ProcessEnv, nowMs: number): Promise<CheckOutcome> {
+export async function check(subject: string, { relation, object, quiet }: Question, env: NodeJS.ProcessEnv, nowMs: number): Promise<CheckOutcome> {
   // A MANIFEST THAT STILL SETS THE OLD VARIABLE IS A FAULT, NOT A FALLBACK.
   // There is no HTTP path left in this module, so an OPENFGA_API_URL carried
   // over from a pre-gRPC deployment cannot do what its author intended; the
@@ -549,8 +563,8 @@ async function check(subject: string, env: NodeJS.ProcessEnv, nowMs: number): Pr
     storeId,
     tupleKey: {
       user: `user:${subject}`,
-      relation: INVENTORY_LEVELS,
-      object: env.OPENFGA_APP_OBJECT?.trim() || DEFAULT_APP_OBJECT,
+      relation,
+      object,
     },
     // Pinning the model id makes the answer reproducible across a model
     // rollout; without it OpenFGA evaluates against whatever the latest model
@@ -688,7 +702,7 @@ async function check(subject: string, env: NodeJS.ProcessEnv, nowMs: number): Pr
       console.error(
         '[ENTITLEMENT] OpenFGA Check failed — denying:',
         `grpc=${grpcCode}${openfgaCode === undefined ? '' : ` openfga=${String(openfgaCode)}`}`,
-        safeFailureText(connectError.rawMessage, presentedToken),
+        quiet === true ? '(text withheld)' : safeFailureText(connectError.rawMessage, presentedToken),
       );
       return stamp({
         allowed: false,
@@ -868,7 +882,7 @@ export async function grantsForSubject(
     // `nowMs` is untouched by this: it is a fixed instant the caller chose for
     // cache arithmetic, not a stopwatch.
     const startedAt = performance.now();
-    const outcome = await check(subject, env, nowMs);
+    const outcome = await check(subject, { relation, object }, env, nowMs);
     const latencyMs = Math.round(performance.now() - startedAt);
 
     const grants = outcome.allowed ? INVENTORY_GRANT : NO_GRANTS;

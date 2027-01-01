@@ -78,10 +78,11 @@ export interface FakeOpenFga {
 const never = new Promise<never>(() => {});
 
 /**
- * @param decide answers one Check. `true` grants the relation asked about.
+ * @param decide answers one Check. `true` grants the relation asked about; an
+ * FgaReply fails or holds this one question while another is answered.
  */
 export async function startFakeOpenFga(
-  decide: (call: FgaCall) => boolean,
+  decide: (call: FgaCall) => boolean | FgaReply,
 ): Promise<FakeOpenFga> {
   const calls: FgaCall[] = [];
   let override: FgaReply | null = null;
@@ -101,8 +102,8 @@ export async function startFakeOpenFga(
         };
         calls.push(call);
 
-        const answer = queued.shift() ?? override;
-        if (answer !== null && answer !== undefined) {
+        const answer = queued.shift() ?? override ?? decide(call);
+        if (typeof answer !== 'boolean') {
           // Hold the stream open and send nothing. `never` rather than a timer:
           // a timer that outlives the test is a leak, and the client's deadline
           // is what this shape exists to exercise.
@@ -116,7 +117,7 @@ export async function startFakeOpenFga(
           }
           return { allowed: answer.allowed ?? false, resolution: '' };
         }
-        return { allowed: decide(call), resolution: '' };
+        return { allowed: answer, resolution: '' };
       },
     });
 

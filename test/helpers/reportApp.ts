@@ -129,6 +129,12 @@ export class ReportCaller {
     throw new Error('enrolment failed');
   }
 
+  /** The headers of one signed JSON call to `url`, for a test that sends it over a socket itself. */
+  async signed(url: string): Promise<Record<string, string>> {
+    const proof = await makeProof(this.key, { htm: 'POST', htu: `${TEST_ORIGIN}${url}`, accessToken: this.token, ...(this.nonce !== undefined ? { nonce: this.nonce } : {}) });
+    return { 'content-type': 'application/json', 'connect-protocol-version': '1', authorization: `DPoP ${this.token}`, dpop: proof };
+  }
+
   /** A signed call to `url` (Submit by default). Retries once when the server asks for a nonce. */
   async send(body: string | Buffer, options: SendOptions = {}, url: string = SUBMIT_PATH): Promise<LightMyRequestResponse> {
     let res: LightMyRequestResponse | undefined;

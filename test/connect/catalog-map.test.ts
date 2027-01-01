@@ -63,6 +63,7 @@ describe('the allowlist itself', () => {
   const MAPPED = [
     'headId', 'requestedAs', 'title', 'manufacturer', 'series', 'character', 'scale', 'releaseYm', 'gtin14s',
     'contentLevel', 'heightMm', 'widthMm', 'depthMm', 'category', 'kind', 'derivativeIds', 'priceHeadline',
+    'heightCorrected',
   ];
 
   it('maps exactly the pinned ProductCard fields, and no price from another key or in another shape', () => {

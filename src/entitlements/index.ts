@@ -65,6 +65,8 @@ export {
   type EntitlementDecision,
 } from './grants.js';
 
+export { mayCorrectCatalog, type CatalogAdminAnswer } from './catalogAdmin.js';
+
 export { isEntitlementSubject, ENTITLEMENT_SUBJECT_PATTERN } from './subject.js';
 
 /**
